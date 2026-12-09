@@ -1,0 +1,4 @@
+# GitHub language statistics: the scoped copy of metaregistrar/php-epp-client is third-party code
+# (vendor/ is recognised as such already).
+vendor-scoped/** linguist-vendored
+composer.lock linguist-generated

@@ -1,0 +1,18 @@
+# Windows thumbnail cache files
+Thumbs.db
+ehthumbs.db
+ehthumbs_vista.db
+# Folder config file
+[Dd]esktop.ini
+.DS_Store
+.vscode
+.claude
+*.log
+
+# TLS client certificates and keys: local only (.gitkeep keeps the folder, .htaccess blocks web access)
+certs/*
+!certs/.gitkeep
+!certs/.htaccess
+
+# Release packages built by bin/build-release.sh
+dist/

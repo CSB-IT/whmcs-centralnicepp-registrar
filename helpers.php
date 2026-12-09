@@ -1,0 +1,854 @@
+<?php
+
+use CentralNicEpp\Epp\Client;
+use CentralNicEpp\Epp\InfoContactResponse;
+use CentralNicEpp\Epp\InfoDomainResponse;
+use Illuminate\Database\Schema\Blueprint;
+use CentralNicEpp\Vendor\Metaregistrar\EPP\eppContactHandle;
+use CentralNicEpp\Vendor\Metaregistrar\EPP\eppDomain;
+use CentralNicEpp\Vendor\Metaregistrar\EPP\eppException;
+use WHMCS\Database\Capsule;
+
+/** Domain roles as WHMCS names them => EPP contact type ('registrant' is the domain:registrant). */
+const CENTRALNICEPP_ROLES = [
+    'Registrant' => 'registrant',
+    'Admin' => 'admin',
+    'Tech' => 'tech',
+    'Billing' => 'billing',
+];
+
+/**
+ * Suffixes whose domains carry no contacts at all: CentralNic refuses any contact on domain:create
+ * (2004 "Contacts are prohibited for this suffix"), even the registrant, and keeps no registrant
+ * data; the registrant's details stay in WHMCS. Every other suffix needs a registrant (2003 "The
+ * 'registrant' contact is empty or missing" without one); the module sends registrant, admin and
+ * tech there. Found on OT&E on 2026-11-20 for the suffixes tested. RegisterDomain retries with the
+ * other model when the registry answers otherwise, so a stale entry costs one refused command and
+ * an activity log line, not a failed order.
+ */
+const CENTRALNICEPP_NO_CONTACT_SUFFIXES = [
+    'ae.org', 'br.com', 'cn.com', 'com.de', 'de.com', 'eu.com', 'gb.net', 'hu.net',
+    'jpn.com', 'mex.com', 'se.net', 'uk.com', 'uk.net', 'us.com', 'us.org',
+];
+
+/** Shown instead of the contact details of a domain without contacts. */
+const CENTRALNICEPP_NO_CONTACTS_MESSAGE = 'The registry keeps no contact details for this domain; the registrant is the account holder.';
+
+/**
+ * Reads an environment variable without WHMCS's env() helper (env() can fatal when another
+ * module ships an older phpdotenv).
+ */
+function centralnicepp_env(string $key, $default = null)
+{
+    $value = getenv($key);
+    if ($value === false) {
+        $value = $_ENV[$key] ?? $_SERVER[$key] ?? null;
+    }
+    return ($value === null || $value === '') ? $default : $value;
+}
+
+/**
+ * The module settings from tblregistrars, decrypted.
+ */
+function centralnicepp_settings(): array
+{
+    static $settings;
+    if ($settings === null) {
+        $settings = array_map(function ($value) {
+            return decrypt($value);
+        }, Capsule::table('tblregistrars')
+            ->where('registrar', 'centralnicepp')
+            ->pluck('value', 'setting')
+            ->toArray());
+    }
+    return $settings;
+}
+
+/**
+ * The shared EPP client of this PHP process (one session per request / cron run). $use replaces
+ * it (tests, scripts with their own client).
+ */
+function centralnicepp_epp(?Client $use = null): Client
+{
+    static $client;
+
+    if ($use !== null) {
+        $client = $use;
+    }
+
+    if (!$client instanceof Client) {
+        $settings = centralnicepp_settings();
+        $test = ($settings['TestMode'] ?? '') === 'on';
+
+        // CentralNic requires a TLS client certificate uploaded in the Registrar Console (Operations
+        // Manual 10.6); fail with a clear message instead of a login error.
+        if (trim((string) ($settings['ClientCert'] ?? '')) === '') {
+            throw new RuntimeException('CentralNic requires a TLS client certificate for EPP. Upload one in the Registrar Console'
+                . ' (Settings -> SSL Certificates) and enter its path in the CentralNic module settings.');
+        }
+
+        $client = new Client([
+            'hostname' => $test ? centralnicepp_env('CENTRALNIC_OTE_HOST', Client::OTE_HOST) : centralnicepp_env('CENTRALNIC_PROD_HOST', Client::PROD_HOST),
+            'port' => (int) ($test ? centralnicepp_env('CENTRALNIC_OTE_PORT', Client::PORT) : centralnicepp_env('CENTRALNIC_PROD_PORT', Client::PORT)),
+            'username' => trim((string) ($settings['Username'] ?? '')),
+            'password' => $settings['Password'] ?? '',
+            'logFile' => centralnicepp_rawLogFile((string) ($settings['DebugLog'] ?? '')),
+            'certFile' => trim((string) ($settings['ClientCert'] ?? '')) ?: null,
+            'keyFile' => trim((string) ($settings['ClientKey'] ?? '')) ?: null,
+            'certPassword' => ($settings['ClientKeyPassword'] ?? '') !== '' ? $settings['ClientKeyPassword'] : null,
+        ]);
+    }
+
+    return $client;
+}
+
+/**
+ * The raw EPP log file of the settings, checked: an absolute path outside the WHMCS directory (the
+ * log holds every registrant's personal data), created with mode 0600. Null when not set.
+ */
+function centralnicepp_rawLogFile(string $path): ?string
+{
+    $path = trim($path);
+    if ($path === '') {
+        return null;
+    }
+    if (!preg_match('#^(/|[A-Za-z]:[\\/])#', $path) || strpos($path, '..') !== false) {
+        throw new RuntimeException('Raw EPP log file: give an absolute path without "..", outside the WHMCS directory.');
+    }
+    $dir = realpath(dirname($path));
+    if ($dir === false || !is_dir($dir)) {
+        throw new RuntimeException('Raw EPP log file: the folder of ' . $path . ' does not exist.');
+    }
+    $roots = array_filter([defined('ROOTDIR') ? realpath(ROOTDIR) : false, realpath((string) ($_SERVER['DOCUMENT_ROOT'] ?? '')), realpath(dirname(__DIR__, 3))]);
+    foreach ($roots as $root) {
+        if ($root !== '/' && ($dir === $root || strpos($dir . '/', rtrim($root, '/') . '/') === 0)) {
+            throw new RuntimeException('Raw EPP log file: ' . $path . ' is inside the WHMCS / web directory; put it outside.');
+        }
+    }
+    if (!file_exists($path)) {
+        $old = umask(0077);
+        touch($path);
+        umask($old);
+    }
+    @chmod($path, 0600);
+    return $path;
+}
+
+/**
+ * The error result of a registrar function. In the client area only registry answers (EPP errors)
+ * and input validation messages are shown; anything else (connection, configuration, file paths)
+ * goes to the activity log and the client sees a generic message.
+ */
+function centralnicepp_error(\Throwable $e, string $context = ''): array
+{
+    if (defined('CLIENTAREA') && !$e instanceof eppException && !$e instanceof InvalidArgumentException) {
+        logActivity('centralnicepp' . ($context !== '' ? ' ' . $context : '') . ': ' . $e->getMessage());
+        return ['error' => centralnicepp_lang('centralnicepp_error_generic', 'The domain registry could not be reached. Please try again later.')];
+    }
+    return ['error' => $e->getMessage()];
+}
+
+/**
+ * In the client area, refuses to act on a domain the client should not manage at the registry: the
+ * WHMCS row must be this module's, Active, and the newest live row of its name (an old client's row
+ * of a name that another client registered since must not reach the registry). Outside the client
+ * area (admin, cron) it does nothing.
+ */
+function centralnicepp_assertClientMayManage(array $params): void
+{
+    if (!defined('CLIENTAREA')) {
+        return;
+    }
+    $row = Capsule::table('tbldomains')->where('id', (int) ($params['domainid'] ?? 0))->first(['id', 'domain', 'registrar', 'status']);
+    if (!$row || $row->registrar !== 'centralnicepp' || $row->status !== 'Active') {
+        throw new InvalidArgumentException(centralnicepp_lang('centralnicepp_error_notmanageable', 'This domain cannot be managed now.'));
+    }
+    $newer = Capsule::table('tbldomains')
+        ->where('domain', $row->domain)
+        ->where('id', '>', (int) $row->id)
+        ->whereNotIn('status', ['Cancelled', 'Transferred Away', 'Fraud'])
+        ->exists();
+    if ($newer) {
+        throw new InvalidArgumentException(centralnicepp_lang('centralnicepp_error_notmanageable', 'This domain cannot be managed now.'));
+    }
+}
+
+/**
+ * A child nameserver hostname of the domain (ns1.example.xyz for example.xyz), or an exception.
+ */
+function centralnicepp_childNameserver(array $params): string
+{
+    $host = centralnicepp_asciiDomain((string) ($params['nameserver'] ?? ''));
+    $domain = centralnicepp_domainName($params);
+    if ($host === $domain || substr($host, -strlen('.' . $domain)) !== '.' . $domain) {
+        throw new InvalidArgumentException('The nameserver ' . $host . ' is not under ' . $domain . '.');
+    }
+    return $host;
+}
+
+/**
+ * The domain name of the WHMCS params, lower-case ASCII (an IDN as its A-label).
+ */
+function centralnicepp_domainName(array $params): string
+{
+    return centralnicepp_asciiDomain($params['sld'] . '.' . ltrim($params['tld'], '.'));
+}
+
+function centralnicepp_asciiDomain(string $name): string
+{
+    $name = rtrim(trim($name), '.');
+    if (preg_match('/[^\x20-\x7e]/', $name) && function_exists('idn_to_ascii')) {
+        $ascii = idn_to_ascii($name, IDNA_NONTRANSITIONAL_TO_ASCII, INTL_IDNA_VARIANT_UTS46);
+        if ($ascii !== false) {
+            $name = $ascii;
+        }
+    }
+    return strtolower($name);
+}
+
+function centralnicepp_isEppError(\Throwable $e, int $code): bool
+{
+    return $e instanceof eppException && (int) $e->getCode() === $code;
+}
+
+/**
+ * Whether domains of this name's suffix take contacts (see CENTRALNICEPP_NO_CONTACT_SUFFIXES).
+ */
+function centralnicepp_suffixHasContacts(string $domain): bool
+{
+    $domain = strtolower(rtrim($domain, '.'));
+    foreach (CENTRALNICEPP_NO_CONTACT_SUFFIXES as $suffix) {
+        if (substr($domain, -strlen($suffix) - 1) === '.' . $suffix) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * Whether a domain:create was refused because of the suffix's contact model: contacts sent where
+ * none are allowed (2004), or none sent where a registrant is required (2003).
+ */
+function centralnicepp_isContactModelError(\Throwable $e, bool $sentContacts): bool
+{
+    if (!$e instanceof eppException) {
+        return false;
+    }
+    return $sentContacts
+        ? (int) $e->getCode() === 2004 && stripos($e->getMessage(), 'contacts are prohibited') !== false
+        : (int) $e->getCode() === 2003 && stripos($e->getMessage(), 'registrant') !== false;
+}
+
+/**
+ * Whether the domain carries any contact. A domain of a suffix with contacts always has a
+ * registrant, so none at all means a suffix without contacts.
+ */
+function centralnicepp_domainHasContacts(InfoDomainResponse $info): bool
+{
+    return trim((string) $info->getDomainRegistrant()) !== '' || array_filter($info->getContactIdsByType());
+}
+
+/**
+ * Whether another live WHMCS row (not this order's) holds the domain name.
+ */
+function centralnicepp_otherLiveDomainRow(array $params, string $domain): bool
+{
+    $names = array_unique([$domain, strtolower(trim(($params['sld'] ?? '') . '.' . ltrim((string) ($params['tld'] ?? ''), '.'), '.'))]);
+    $ids = Capsule::table('tbldomains')
+        ->whereIn('domain', $names)
+        ->whereIn('status', ['Active', 'Pending Transfer', 'Grace', 'Redemption'])
+        ->pluck('id');
+    foreach ($ids as $id) {
+        if ((int) $id !== (int) ($params['domainid'] ?? 0)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * The calendar date (YYYY-MM-DD) of a registry timestamp. CentralNic expiry timestamps are UTC
+ * end of day (e.g. 2021-01-10T23:59:59.0Z), so the UTC date is the expiry date; converting to
+ * local time could move it to the next day.
+ */
+function centralnicepp_date($value): string
+{
+    $time = strtotime((string) $value);
+    if ($time === false) {
+        throw new RuntimeException('Invalid date from the registry: ' . $value);
+    }
+    return gmdate('Y-m-d', $time);
+}
+
+/**
+ * The language string of $key in the active WHMCS language, or $fallback.
+ */
+function centralnicepp_lang(string $key, string $fallback): string
+{
+    if (class_exists('Lang')) {
+        $text = \Lang::trans($key);
+        if ($text !== $key && $text !== '') {
+            return $text;
+        }
+    }
+    return $fallback;
+}
+
+/**
+ * 7-bit ASCII form of a text. CentralNic requires the int postal info to be US-ASCII (RFC 5733,
+ * Operations Manual 10.2 and 10.5.2), and the module sends only the int form: "Kovács Ödön" ->
+ * "Kovacs Odon", "Straße" -> "Strasse". Characters that have no ASCII form are dropped.
+ */
+function centralnicepp_ascii(string $text): string
+{
+    if (!preg_match('/[^\x00-\x7f]/', $text)) {
+        return $text;
+    }
+    $ascii = false;
+    if (function_exists('transliterator_transliterate')) {
+        $ascii = transliterator_transliterate('Any-Latin; Latin-ASCII', $text);
+    }
+    if ($ascii === false || $ascii === null) {
+        $ascii = function_exists('iconv') ? @iconv('UTF-8', 'ASCII//TRANSLIT//IGNORE', $text) : false;
+    }
+    if ($ascii === false || $ascii === null) {
+        $ascii = $text;
+    }
+    return trim(preg_replace('/\s+/', ' ', preg_replace('/[^\x20-\x7e]/', '', $ascii)));
+}
+
+/**
+ * Contact data for Client::contactCreate()/contactUpdate() from the WHMCS params: the registrant
+ * ($prefix '') or the admin contact ($prefix 'admin'). Uses the 'original' values (WHMCS strips
+ * accents in the top-level params in its own way) and transliterates them with centralnicepp_ascii().
+ * Null when the params have no such contact (no email).
+ */
+function centralnicepp_contactDataFromParams(array $params, string $prefix = ''): ?array
+{
+    $original = $params['original'] ?? [];
+    $get = function ($key) use ($params, $original, $prefix) {
+        return trim((string) ($original[$prefix . $key] ?? $params[$prefix . $key] ?? ''));
+    };
+
+    if ($get('email') === '') {
+        return null;
+    }
+
+    $country = $prefix === '' ? ($params['countrycode'] ?? $get('country')) : $get('country');
+
+    return centralnicepp_contactData(
+        $get('firstname'),
+        $get('lastname'),
+        $get('companyname'),
+        [$get('address1'), $get('address2')],
+        $get('city'),
+        $get('state'),
+        $get('postcode'),
+        strtoupper((string) $country),
+        (string) ($params[$prefix . 'fullphonenumber'] ?? $original[$prefix . 'fullphonenumber'] ?? $get('phonenumber')),
+        $get('email')
+    );
+}
+
+/**
+ * Contact data from a WHMCS contact details block (SaveContactDetails: 'First Name', ...).
+ */
+function centralnicepp_contactDataFromDetails(array $details): array
+{
+    $get = function ($key) use ($details) {
+        return trim((string) ($details[$key] ?? ''));
+    };
+
+    $phone = $get('Phone Number');
+    if ($phone !== '' && strpos($phone, '.') === false && $get('Phone Country Code') !== '') {
+        $phone = '+' . ltrim($get('Phone Country Code'), '+') . '.' . preg_replace('/\D/', '', $phone);
+    }
+
+    return centralnicepp_contactData(
+        $get('First Name'),
+        $get('Last Name'),
+        $get('Company Name'),
+        [$get('Address 1'), $get('Address 2'), $get('Address 3')],
+        $get('City'),
+        $get('State'),
+        $get('Postcode'),
+        strtoupper($get('Country')),
+        $phone,
+        $get('Email Address')
+    );
+}
+
+/**
+ * CentralNic contact data, all 7-bit ASCII: name = the person, org = the company (empty for
+ * individuals; a company without a person name gets the company as name too). name, city, cc and
+ * email are mandatory at the registry; the phone is optional and must be E.164a (+CC.NUMBER).
+ */
+function centralnicepp_contactData(string $firstName, string $lastName, string $company, array $streets, string $city, string $state, string $postcode, string $country, string $phone, string $email): array
+{
+    $person = centralnicepp_ascii(trim($firstName . ' ' . $lastName));
+    $company = centralnicepp_ascii($company);
+
+    return [
+        'name' => $person !== '' ? $person : $company,
+        'org' => $company,
+        'streets' => array_values(array_filter(array_map('centralnicepp_ascii', array_map('trim', $streets)), 'strlen')),
+        'city' => centralnicepp_ascii($city),
+        'sp' => centralnicepp_ascii($state),
+        'pc' => preg_replace('/[^A-Za-z0-9 \-]/', '', centralnicepp_ascii($postcode)),
+        'cc' => $country === 'UK' ? 'GB' : $country,
+        'voice' => centralnicepp_phone($phone),
+        'email' => trim($email),
+    ];
+}
+
+/**
+ * A phone number in E.164a form (+CC.NUMBER), or '' when it cannot be one.
+ */
+function centralnicepp_phone(string $phone): string
+{
+    $phone = preg_replace('/[^\d+.]/', '', $phone);
+    if (preg_match('/^\+(\d{1,3})\.(\d{1,14})$/', $phone)) {
+        return $phone;
+    }
+    if (preg_match('/^\+(\d{1,3})\.?(\d+)$/', $phone, $m) && strlen($m[2]) <= 14) {
+        return '+' . $m[1] . '.' . $m[2];
+    }
+    return '';
+}
+
+/**
+ * Whether a registry contact holds the given data, compared case- and whitespace-insensitively.
+ */
+function centralnicepp_contactMatches(InfoContactResponse $contact, array $data): bool
+{
+    $normalize = function ($value) {
+        $value = InfoContactResponse::decode($value);
+        return mb_convert_case(trim(preg_replace('/\s+/u', ' ', $value)), MB_CASE_LOWER, 'UTF-8');
+    };
+
+    $pairs = [
+        [$contact->getDecodedName(), $data['name']],
+        [$contact->getDecodedCompanyname(), $data['org']],
+        [implode(' ', $contact->getDecodedStreets()), implode(' ', $data['streets'])],
+        [$contact->getContactCity(), $data['city']],
+        [$contact->getContactProvince(), $data['sp']],
+        [$contact->getContactZipcode(), $data['pc']],
+        [$contact->getContactCountrycode(), $data['cc']],
+        [$contact->getContactVoice(), $data['voice']],
+        [$contact->getContactEmail(), $data['email']],
+    ];
+    foreach ($pairs as [$registry, $whmcs]) {
+        if ($normalize($registry) !== $normalize($whmcs)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+/**
+ * Checks the mandatory contact fields before a command the registry would refuse.
+ */
+function centralnicepp_validateContactData(array $data, string $role): void
+{
+    foreach (['name' => 'name', 'city' => 'city', 'cc' => 'country', 'email' => 'email address'] as $key => $label) {
+        if (trim((string) $data[$key]) === '') {
+            throw new InvalidArgumentException('The ' . $role . ' ' . $label . ' is empty (required by CentralNic).');
+        }
+    }
+    // The EPP library does not escape the email element, so only a plain valid address is sent.
+    if (filter_var($data['email'], FILTER_VALIDATE_EMAIL) === false || preg_match('/[&<>;"\'\s]/', $data['email'])) {
+        throw new InvalidArgumentException('The ' . $role . ' email address is not valid.');
+    }
+    if (!preg_match('/^[A-Z]{2}$/', (string) $data['cc'])) {
+        throw new InvalidArgumentException('The ' . $role . ' country must be a two-letter code.');
+    }
+}
+
+/**
+ * Creates mod_centralnicepp_contacts if it does not exist. The only local state of the module: the
+ * contacts it created (or found with bin/sync-contacts.php), so registrations can reuse them.
+ * userid is the WHMCS client that owns the contact; 0 means shared or unknown (seen on domains of
+ * more than one client): such a contact is never reused and never edited in place.
+ */
+function centralnicepp_ensureContactsTable(): void
+{
+    static $checked = false;
+    if ($checked) {
+        return;
+    }
+    if (!Capsule::schema()->hasTable('mod_centralnicepp_contacts')) {
+        Capsule::schema()->create('mod_centralnicepp_contacts', function (Blueprint $table) {
+            $table->increments('id');
+            $table->string('EPPid', 16)->unique();
+            $table->string('email', 255);
+            $table->string('name', 255);
+            $table->string('domain', 255)->nullable();
+            $table->unsignedInteger('userid')->default(0)->index();
+            $table->timestamps();
+        });
+    } elseif (!Capsule::schema()->hasColumn('mod_centralnicepp_contacts', 'userid')) {
+        // Rows from before the column existed are of unknown ownership (0).
+        Capsule::schema()->table('mod_centralnicepp_contacts', function (Blueprint $table) {
+            $table->unsignedInteger('userid')->default(0)->index();
+        });
+    }
+    $checked = true;
+}
+
+/**
+ * Stores or updates a contact row. $userid null keeps the stored owner.
+ */
+function centralnicepp_storeContact(string $eppId, array $data, ?string $domain, ?int $userid = null): void
+{
+    centralnicepp_ensureContactsTable();
+    $now = date('Y-m-d H:i:s');
+    $eppId = strtoupper($eppId);
+    $exists = Capsule::table('mod_centralnicepp_contacts')->where('EPPid', $eppId)->exists();
+    $values = [
+        'email' => mb_substr((string) $data['email'], 0, 255),
+        'name' => mb_substr((string) $data['name'], 0, 255),
+        'updated_at' => $now,
+    ];
+    if ($domain !== null) {
+        $values['domain'] = $domain;
+    }
+    if ($userid !== null) {
+        $values['userid'] = max(0, $userid);
+    }
+    if ($exists) {
+        Capsule::table('mod_centralnicepp_contacts')->where('EPPid', $eppId)->update($values);
+    } else {
+        Capsule::table('mod_centralnicepp_contacts')->insert($values + ['EPPid' => $eppId, 'created_at' => $now]);
+    }
+}
+
+/**
+ * The WHMCS client that owns a contact of ours according to mod_centralnicepp_contacts, or 0
+ * (shared, unknown, or not in the table).
+ */
+function centralnicepp_contactOwner(string $eppId): int
+{
+    centralnicepp_ensureContactsTable();
+    return (int) Capsule::table('mod_centralnicepp_contacts')->where('EPPid', strtoupper($eppId))->value('userid');
+}
+
+/**
+ * A contact of ours holding the given data for WHMCS client $userid: an earlier one of the same
+ * client with the same email and data if there is one, else a new contact. Contacts are never
+ * shared between clients: a shared contact edited by one client would change the other's domains.
+ * Contacts on pendingDelete (CentralNic purges unlinked contacts) are not reused.
+ */
+function centralnicepp_contactFor(array $data, string $role, ?string $domain, int $userid): string
+{
+    static $memo = [];
+
+    centralnicepp_validateContactData($data, $role);
+    $key = $userid . ':' . md5(json_encode($data));
+    if (isset($memo[$key])) {
+        return $memo[$key];
+    }
+
+    $client = centralnicepp_epp();
+
+    centralnicepp_ensureContactsTable();
+    $candidates = $userid > 0
+        ? Capsule::table('mod_centralnicepp_contacts')
+            ->where('email', $data['email'])
+            ->where('userid', $userid)
+            ->orderBy('id', 'desc')
+            ->pluck('EPPid')
+        : [];
+
+    foreach ($candidates as $candidate) {
+        try {
+            $contact = $client->contactInfo($candidate);
+        } catch (eppException $e) {
+            if (centralnicepp_isEppError($e, Client::OBJECT_DOES_NOT_EXIST) || centralnicepp_isEppError($e, Client::AUTHORIZATION_ERROR)) {
+                Capsule::table('mod_centralnicepp_contacts')->where('EPPid', $candidate)->delete();
+                continue;
+            }
+            throw $e;
+        }
+        if ($client->isOurs($contact->getContactClientId()) && !$contact->hasStatus('pendingDelete') && centralnicepp_contactMatches($contact, $data)) {
+            return $memo[$key] = strtoupper((string) $candidate);
+        }
+    }
+
+    $prefix = (string) (centralnicepp_settings()['ContactPrefix'] ?? '');
+    $data['authInfo'] = Client::randomPassword();
+
+    for ($attempt = 0; $attempt < 3; $attempt++) {
+        $data['id'] = Client::newContactId($prefix);
+        try {
+            $id = strtoupper($client->contactCreate($data));
+            centralnicepp_storeContact($id, $data, $domain, $userid);
+            return $memo[$key] = $id;
+        } catch (eppException $e) {
+            // A random id that happens to exist already: try another one.
+            if (!centralnicepp_isEppError($e, Client::OBJECT_EXISTS)) {
+                throw $e;
+            }
+        }
+    }
+
+    throw new RuntimeException('Could not create a contact with a unique id at CentralNic.');
+}
+
+/**
+ * The tech contact for new domains: the configured registrar contact, or the admin contact.
+ */
+function centralnicepp_techContact(string $adminId): string
+{
+    $tech = strtoupper(trim((string) (centralnicepp_settings()['TechContact'] ?? '')));
+    return $tech !== '' ? $tech : $adminId;
+}
+
+/**
+ * Registrant, admin and tech contact ids for a new or transferred domain from the WHMCS params.
+ *
+ * @return array{registrant: string, admin: string, tech: string}
+ */
+function centralnicepp_contactsFromParams(array $params, string $domain): array
+{
+    $registrantData = centralnicepp_contactDataFromParams($params);
+    if ($registrantData === null) {
+        throw new InvalidArgumentException('The registrant email address is empty.');
+    }
+    $userid = (int) ($params['userid'] ?? 0);
+    $registrant = centralnicepp_contactFor($registrantData, 'registrant', $domain, $userid);
+
+    $adminData = centralnicepp_contactDataFromParams($params, 'admin');
+    $admin = $adminData !== null ? centralnicepp_contactFor($adminData, 'admin', $domain, $userid) : $registrant;
+
+    return ['registrant' => $registrant, 'admin' => $admin, 'tech' => centralnicepp_techContact($admin)];
+}
+
+/**
+ * Turns on the registrar lock (clientTransferProhibited) of a domain just registered or transferred
+ * in. domain:create has no status element (RFC 5731), so this is a domain:update right after it.
+ * A failure is only logged: the registration or transfer itself has succeeded.
+ *
+ * @param InfoDomainResponse|null $info the domain's current info, if already fetched (no update when
+ *                                      the lock is on already)
+ */
+function centralnicepp_lockNewDomain(Client $client, string $domain, ?InfoDomainResponse $info, string $context): void
+{
+    try {
+        if ($info && $info->hasStatus('clientTransferProhibited')) {
+            return;
+        }
+        $add = new eppDomain($domain);
+        $add->addStatus(Client::status('clientTransferProhibited'));
+        $client->domainUpdate($domain, $add);
+    } catch (\Exception $e) {
+        logActivity('centralnicepp ' . $context . ' ' . $domain . ': done, but turning on the registrar lock failed: '
+            . $e->getMessage() . ' Turn on the registrar lock of the domain to retry.');
+    }
+}
+
+/**
+ * Finishes a completed incoming transfer: turns the registrar lock on and replaces the previous
+ * registrar's contacts (only those that are not ours, so it is safe to repeat). Failures are only
+ * logged, the transfer itself has succeeded.
+ */
+function centralnicepp_finishTransfer(Client $client, string $domain, InfoDomainResponse $info, array $params, string $context): void
+{
+    centralnicepp_lockNewDomain($client, $domain, $info, $context);
+
+    try {
+        centralnicepp_takeOverContacts($domain, $info, $params);
+    } catch (\Exception $e) {
+        logActivity('centralnicepp ' . $context . ' ' . $domain . ': transferred, but replacing the contacts failed: ' . $e->getMessage()
+            . ' Save the contact details of the domain to retry.');
+    }
+}
+
+/**
+ * The registrant params (client details and userid) for a function WHMCS may call without them:
+ * the WHMCS documentation lists only domain fields for TransferSync, while its module parameter
+ * reference says every function gets the client details. Given params are used when they have
+ * them; otherwise the domain's client is read from WHMCS (GetClientsDetails), and admin is the
+ * registrant.
+ */
+function centralnicepp_registrantParams(array $params): array
+{
+    if (trim((string) ($params['email'] ?? '')) !== '' && (int) ($params['userid'] ?? 0) > 0) {
+        return $params;
+    }
+
+    $domainId = (int) ($params['domainid'] ?? 0);
+    $row = Capsule::table('tbldomains')->where('id', $domainId)->first(['id', 'userid']);
+    if (!$row || (int) $row->userid <= 0) {
+        throw new RuntimeException('The WHMCS domain #' . $domainId . ' or its client was not found.');
+    }
+
+    $result = localAPI('GetClientsDetails', ['clientid' => (int) $row->userid, 'stats' => false]);
+    if (($result['result'] ?? '') !== 'success') {
+        throw new RuntimeException('GetClientsDetails failed: ' . ($result['message'] ?? 'no answer'));
+    }
+    $details = isset($result['client']) && is_array($result['client']) ? $result['client'] + $result : $result;
+
+    $contact = ['userid' => (int) $row->userid];
+    foreach (['firstname', 'lastname', 'companyname', 'email', 'address1', 'address2', 'city', 'state', 'postcode'] as $key) {
+        $contact[$key] = (string) ($details[$key] ?? '');
+    }
+    $contact['countrycode'] = (string) ($details['countrycode'] ?? $details['country'] ?? '');
+    $contact['fullphonenumber'] = (string) ($details['phonenumberformatted'] ?? $details['phonenumber'] ?? '');
+
+    // No 'original' copy (GetClientsDetails returns the stored data) and no admin* fields: admin
+    // becomes the registrant (centralnicepp_contactsFromParams()).
+    foreach (array_keys($params) as $key) {
+        if ($key === 'original' || strpos((string) $key, 'admin') === 0) {
+            unset($params[$key]);
+        }
+    }
+
+    return $contact + $params;
+}
+
+/**
+ * Sets the contacts of a domain in one domain:update. $wanted maps registrant/admin/tech/billing
+ * to a contact id (the only contact of that type afterwards), false (remove every contact of that
+ * type) or null (leave as is).
+ */
+function centralnicepp_setDomainContacts(string $domain, InfoDomainResponse $info, array $wanted): void
+{
+    $add = new eppDomain($domain);
+    $remove = new eppDomain($domain);
+    $hasAdd = false;
+    $hasRemove = false;
+    $change = null;
+
+    foreach ($wanted as $type => $newId) {
+        if ($newId === null) {
+            continue;
+        }
+        if ($type === 'registrant') {
+            if (is_string($newId) && strcasecmp((string) $info->getDomainRegistrant(), $newId) !== 0) {
+                $change = new eppDomain($domain);
+                $change->setRegistrant($newId);
+            }
+            continue;
+        }
+
+        $current = $info->getContactIdsByType()[$type] ?? [];
+        $keep = false;
+        foreach ($current as $oldId) {
+            if (is_string($newId) && strcasecmp($oldId, $newId) === 0) {
+                $keep = true;
+                continue;
+            }
+            $remove->addContact(new eppContactHandle($oldId, $type));
+            $hasRemove = true;
+        }
+        if (is_string($newId) && !$keep) {
+            $add->addContact(new eppContactHandle($newId, $type));
+            $hasAdd = true;
+        }
+    }
+
+    if ($hasAdd || $hasRemove || $change) {
+        centralnicepp_epp()->domainUpdate($domain, $hasAdd ? $add : null, $hasRemove ? $remove : null, $change);
+    }
+}
+
+/**
+ * Replaces the contacts of a domain that came from another registrar with ours built from the
+ * WHMCS params. CentralNic transfers only the domain (and its subordinate hosts); the contacts stay
+ * with the previous registrar, and contacts of another registrar cannot be assigned to a domain
+ * anew, so after a transfer the domain gets our own contacts. Only the roles held by contacts
+ * that are not ours are replaced; a billing contact of the previous registrar is removed.
+ */
+function centralnicepp_takeOverContacts(string $domain, InfoDomainResponse $info, array $params): void
+{
+    $client = centralnicepp_epp();
+    $foreign = function (array $ids) use ($client): bool {
+        foreach ($ids as $id) {
+            try {
+                if (!$client->isOurs($client->contactInfo($id)->getContactClientId())) {
+                    return true;
+                }
+            } catch (eppException $e) {
+                if (centralnicepp_isEppError($e, Client::AUTHORIZATION_ERROR) || centralnicepp_isEppError($e, Client::OBJECT_DOES_NOT_EXIST)) {
+                    return true;
+                }
+                throw $e;
+            }
+        }
+        return false;
+    };
+
+    // A suffix without contacts: nothing to take over.
+    if (!centralnicepp_domainHasContacts($info)) {
+        return;
+    }
+
+    $types = $info->getContactIdsByType();
+    $registrant = trim((string) $info->getDomainRegistrant());
+    $replace = [
+        'registrant' => $registrant === '' || $foreign([$registrant]),
+        'admin' => empty($types['admin']) || $foreign($types['admin']),
+        'tech' => empty($types['tech']) || $foreign($types['tech']),
+    ];
+    $removeBilling = !empty($types['billing']) && $foreign($types['billing']);
+
+    if (!in_array(true, $replace, true) && !$removeBilling) {
+        return;
+    }
+
+    $contacts = centralnicepp_contactsFromParams(centralnicepp_registrantParams($params), $domain);
+    $wanted = ['billing' => $removeBilling ? false : null];
+    foreach ($replace as $type => $needed) {
+        $wanted[$type] = $needed ? $contacts[$type] : null;
+    }
+    centralnicepp_setDomainContacts($domain, $info, $wanted);
+}
+
+/**
+ * Nameserver hostnames from the WHMCS params (ns1..ns5), lower-case ASCII, without duplicates.
+ *
+ * @return string[]
+ */
+function centralnicepp_nameserversFromParams(array $params): array
+{
+    $nameservers = [];
+    for ($i = 1; $i <= 5; $i++) {
+        $host = trim(explode('|', (string) ($params['ns' . $i] ?? ''))[0]);
+        if ($host === '') {
+            continue;
+        }
+        $host = centralnicepp_asciiDomain($host);
+        if (!in_array($host, $nameservers, true)) {
+            $nameservers[] = $host;
+        }
+    }
+    return $nameservers;
+}
+
+/**
+ * Validates a DS record from the client area form and returns it normalized.
+ */
+function centralnicepp_validateDs($keyTag, $alg, $digestType, $digest): array
+{
+    $keyTag = trim((string) $keyTag);
+    $alg = trim((string) $alg);
+    $digestType = trim((string) $digestType);
+    $digest = strtoupper(preg_replace('/\s+/', '', (string) $digest));
+
+    if (!ctype_digit($keyTag) || (int) $keyTag > 65535) {
+        throw new InvalidArgumentException(centralnicepp_lang('centralnicepp_dnssec_err_keytag', 'The key tag must be a number between 0 and 65535.'));
+    }
+    if (!in_array($alg, ['8', '10', '13', '14', '15', '16'], true)) {
+        throw new InvalidArgumentException(centralnicepp_lang('centralnicepp_dnssec_err_algorithm', 'Unsupported DNSSEC algorithm.'));
+    }
+    $lengths = ['2' => 64, '4' => 96];
+    if (!isset($lengths[$digestType])) {
+        throw new InvalidArgumentException(centralnicepp_lang('centralnicepp_dnssec_err_digesttype', 'Unsupported digest type.'));
+    }
+    if (!ctype_xdigit($digest) || strlen($digest) !== $lengths[$digestType]) {
+        throw new InvalidArgumentException(centralnicepp_lang('centralnicepp_dnssec_err_digest', 'The digest must be a hexadecimal string of the length its digest type requires.'));
+    }
+
+    return ['keyTag' => $keyTag, 'alg' => $alg, 'digestType' => $digestType, 'digest' => $digest];
+}

@@ -1,0 +1,61 @@
+# On a version tag (v1.0, v1.1.0, ...): check the tree, run the offline tests, build the installable
+# package with bin/build-release.sh, test the package itself, and publish it as a GitHub release.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: intl, dom, openssl, mbstring
+          tools: composer
+          coverage: none
+
+      - name: Validate composer.json and composer.lock
+        run: composer validate --strict --no-check-publish
+
+      - name: Check that vendor-scoped/ matches vendor/metaregistrar/
+        run: |
+          php bin/scope-vendor.php
+          git diff --exit-code -- vendor-scoped
+          test -z "$(git status --porcelain -- vendor-scoped)"
+
+      - name: Offline tests
+        run: |
+          php tests/parse-test.php
+          php tests/module-test.php
+
+      - name: Build the package
+        run: bin/build-release.sh "$GITHUB_REF_NAME" "$GITHUB_REF_NAME"
+
+      - name: Test the package
+        run: |
+          pkg=$(mktemp -d)
+          unzip -q "dist/centralnicepp-$GITHUB_REF_NAME.zip" -d "$pkg"
+          ! unzip -Z1 "dist/centralnicepp-$GITHUB_REF_NAME.zip" | grep -E '^centralnicepp/(tests|certs|vendor/metaregistrar)/'
+          cp -R tests "$pkg/centralnicepp/"
+          php "$pkg/centralnicepp/tests/parse-test.php"
+          php "$pkg/centralnicepp/tests/module-test.php"
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          files=(dist/centralnicepp-"$GITHUB_REF_NAME".zip dist/centralnicepp-"$GITHUB_REF_NAME".zip.sha256)
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "${files[@]}" --verify-tag \
+              --title "centralnicepp $GITHUB_REF_NAME" --generate-notes
+          fi

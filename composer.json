@@ -1,0 +1,34 @@
+{
+    "name": "csb-it/whmcs-centralnicepp-registrar",
+    "description": "WHMCS registrar module for the CentralNic registry (gTLDs, ccTLDs and SLDs) via EPP",
+    "type": "project",
+    "license": "GPL-3.0-or-later",
+    "homepage": "https://github.com/CSB-IT/whmcs-centralnicepp-registrar",
+    "require": {
+        "php": ">=7.4",
+        "metaregistrar/php-epp-client": "^1.0.16"
+    },
+    "autoload": {
+        "psr-4": {
+            "CentralNicEpp\\": "lib/CentralNicEpp/"
+        },
+        "files": [
+            "vendor-scoped/autoload.php"
+        ],
+        "exclude-from-classmap": [
+            "vendor/metaregistrar/"
+        ]
+    },
+    "config": {
+        "optimize-autoloader": true,
+        "autoloader-suffix": "CentralNicEpp"
+    },
+    "scripts": {
+        "post-install-cmd": [
+            "@php bin/scope-vendor.php"
+        ],
+        "post-update-cmd": [
+            "@php bin/scope-vendor.php"
+        ]
+    }
+}

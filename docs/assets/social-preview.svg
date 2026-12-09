@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640">
+  <defs>
+    <linearGradient id="page" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0f0d2e"/>
+      <stop offset="1" stop-color="#1e1b4b"/>
+    </linearGradient>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#312e81"/>
+      <stop offset="1" stop-color="#4f46e5"/>
+    </linearGradient>
+  </defs>
+  <rect width="1280" height="640" fill="url(#page)"/>
+  <!-- badge: the motif of logo.svg at 320x320 -->
+  <g transform="translate(120 160) scale(0.625)">
+    <rect width="512" height="512" rx="104" fill="url(#bg)"/>
+    <g font-family="Menlo, 'DejaVu Sans Mono', Consolas, monospace" font-weight="700" text-anchor="middle">
+      <text x="256" y="282" font-size="118" fill="#ffffff"><tspan fill="#a5b4fc">&lt;</tspan>.<tspan dy="12">*</tspan><tspan dy="-12" fill="#a5b4fc">&gt;</tspan></text>
+      <text x="256" y="372" font-size="30" letter-spacing="7" fill="#e0e7ff">EPP·WHMCS</text>
+    </g>
+    <rect x="186" y="310" width="140" height="7" rx="3.5" fill="#f2c94c"/>
+  </g>
+  <text x="520" y="278" font-family="Menlo, 'DejaVu Sans Mono', Consolas, monospace" font-weight="700" font-size="72" fill="#ffffff">centralnicepp</text>
+  <rect x="522" y="304" width="150" height="8" rx="4" fill="#f2c94c"/>
+  <g font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="34" fill="#c7d2fe">
+    <text x="520" y="372">WHMCS registrar module for the</text>
+    <text x="520" y="418">CentralNic registry, over EPP</text>
+  </g>
+  <text x="520" y="486" font-family="Menlo, 'DejaVu Sans Mono', Consolas, monospace" font-size="22" letter-spacing="2" fill="#a5b4fc">gTLDs · ccTLDs · SLDs · GPL-3.0</text>
+</svg>
