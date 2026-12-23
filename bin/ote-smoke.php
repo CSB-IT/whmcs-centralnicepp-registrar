@@ -257,6 +257,9 @@ if ($user2 && $pass2 !== false) {
         $assert($other->isOurs($info->getDomainClientId()), 'clID is still ' . $info->getDomainClientId());
         return 'exDate ' . $info->getDomainExpirationDate() . ', contacts ' . json_encode($info->getContactIdsByType());
     });
+    $probe('domain:info with the auth code of the transfer (still valid afterwards?)', function () use ($other, $domain, $authInfo) {
+        $other->domainInfo($domain, $authInfo);
+    });
     $probe("contact:info of $user's contact by $user2 (after the transfer)", function () use ($other, $companyId) {
         return 'clID ' . $other->contactInfo($companyId)->getContactClientId();
     });

@@ -35,7 +35,10 @@ certificate, the module architecture and testing.
    EPP password, certificate paths. *Test environment* uses OT&E (an OT&E account from the console's
    *Test* page, with its own certificate upload).
 4. Language strings: include `lang/<language>.inc.php` from `[WHMCS]/lang/overrides/<language>.php`
-   (english, hungarian, german).
+   (english, hungarian, german, slovenian), e.g. in `english.php`:
+   `include __DIR__ . '/../../modules/registrars/centralnicepp/lang/english.inc.php';`. Each
+   language needs its own include: WHMCS does not fall back to the override of another language, and the
+   module then shows its built-in English texts.
 5. Web access: the module folder carries a deny-all `.htaccess` (only `logo.png` is served) for
    Apache with `AllowOverride` enabled. On nginx, include [docs/nginx.conf](docs/nginx.conf) in the
    WHMCS `server { }` block. Copy the module without `.DS_Store` files and without `certs/` keys.
@@ -120,8 +123,8 @@ the TLS key outside the web root, and deny-all web access to the module folder. 
   transfer test. See [docs/testing.md](docs/testing.md).
 - `bin/build-release.sh VERSION [GIT-REF]` – builds the installable package
   `dist/centralnicepp-VERSION.zip` (and `.sha256`) from the committed files of GIT-REF (default `HEAD`).
-- `php tests/parse-test.php`, `php tests/module-test.php`, `php tests/xml-validate.php DIR` –
-  offline tests (response parsing, WHMCS functions against a fake EPP client, schema validation
+- `php tests/parse-test.php`, `php tests/module-test.php`, `php tests/lang-test.php`, `php tests/xml-validate.php DIR` –
+  offline tests (response parsing, WHMCS functions against a fake EPP client, language files, schema validation
   against the XSD bundle from the Registrar Console).
 
 ## Releases

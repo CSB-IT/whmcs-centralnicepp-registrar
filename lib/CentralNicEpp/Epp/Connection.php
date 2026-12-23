@@ -3,6 +3,7 @@
 namespace CentralNicEpp\Epp;
 
 use CentralNicEpp\Vendor\Metaregistrar\EPP\eppConnection;
+use CentralNicEpp\Vendor\Metaregistrar\EPP\eppException;
 
 /**
  * Metaregistrar connection set up for the CentralNic registry.
@@ -35,5 +36,29 @@ class Connection extends eppConnection
 
         $this->addCommandResponse('CentralNicEpp\Vendor\Metaregistrar\EPP\eppInfoDomainRequest', InfoDomainResponse::class);
         $this->addCommandResponse('CentralNicEpp\Vendor\Metaregistrar\EPP\eppInfoContactRequest', InfoContactResponse::class);
+    }
+
+    /**
+     * Two corrections for an answer that is not XML. If other code of the PHP process has turned on
+     * libxml_use_internal_errors(), upstream returns null and request() then fails with a TypeError, which
+     * callers that catch \Exception miss. Otherwise its error handler throws out of loadXML() and stays
+     * installed for the rest of the process.
+     */
+    public function writeandread($content)
+    {
+        try {
+            $response = parent::writeandread($content);
+        } catch (eppException $e) {
+            $handler = set_error_handler(null);
+            restore_error_handler();
+            if ($handler === [$this, 'HandleXmlError']) {
+                restore_error_handler();
+            }
+            throw $e;
+        }
+        if ($response === null) {
+            throw new eppException('Unreadable answer from the CentralNic EPP server.');
+        }
+        return $response;
     }
 }

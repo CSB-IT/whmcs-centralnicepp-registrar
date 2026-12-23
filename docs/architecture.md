@@ -6,6 +6,7 @@
   WHMCS asks. There are no local mirror tables of domains or statuses.
 - **One local table:** `mod_centralnicepp_contacts` remembers the contacts the module created or
   synced, so a new registration for the same person reuses the existing contact.
+  A renewal that got no answer is also noted for 30 days (`centralniceppLostRenewal` in WHMCS's `tbldomains_extra`).
 - **`vendor/` is never patched.** Fixes and additions to metaregistrar/php-epp-client live in
   `lib/CentralNicEpp/Epp/`, so `composer update` is safe.
 - **Own namespace for the library.** All WHMCS modules share one PHP process, and Metaregistrar's
@@ -27,7 +28,7 @@ centralnicepp.php                  WHMCS registrar functions (centralnicepp_Regi
 helpers.php                     WHMCS glue: settings, client factory, contact data, contact reuse
 dnssec.tpl                      client area DNSSEC page
 logo.png                        125x40 module logo for the WHMCS admin (source: docs/assets/logo-wide.svg)
-lang/*.inc.php                  english, hungarian, german strings (DNSSEC page)
+lang/*.inc.php                  english, hungarian, german, slovenian strings (DNSSEC page, client area errors)
 lib/CentralNicEpp/Epp/
   Client.php                    session handling and one method per EPP command
   Connection.php                eppConnection + secDNS, rgp and corrected response mapping
@@ -169,7 +170,8 @@ Auto-Renew Grace Period to get the renewal credited; the module does not do that
   its name (`centralnicepp_assertClientMayManage()`). Only the admin area (`ADMINAREA`) and the command
   line are exempt; an environment that is not recognised (e.g. the WHMCS API) is checked like the client
   area. Child nameservers must be under the domain.
-  Clients see registry answers and validation messages, but connection or configuration errors
+  Clients see registry answers, validation messages and the warnings against repeating a renewal
+  (`CentralNicEppNotice`), but connection or configuration errors
   only as a generic message (details in the activity log, `centralnicepp_error()`).
 - **DNSSEC page**: POST + `check_token()` for every change, strict DS validation, records removed
   by value, every template variable escaped, the confirmation text JSON-encoded.
@@ -177,7 +179,10 @@ Auto-Renew Grace Period to get the renewal credited; the module does not do that
   order's registrant, created in the last 30 minutes (a retried order), never for another domain.
 - **Transfer**: a failed request counts as success only if the transfer is pending with us as the
   requester, or the domain is ours with a transfer date in the last 7 days (so a domain already with us
-  cannot be ordered away); never when the auth code was refused or another WHMCS row or client holds the
+  cannot be ordered away). After a transport error or a refused login nobody has checked the auth code: a domain of ours must
+  then have been transferred since the request (a transfer may change the code), and for a pending transfer
+  a `domain:info` with the code checks it (a wrong one is refused with 2202).
+  Never when the auth code was refused or another WHMCS row or client holds the
   domain (not even a Pending or Expired one). TransferSync does not take over a domain that another live row or client holds either.
 - **Input**: postcodes and emails are restricted before they reach the EPP library, which does not
   escape those two elements.
@@ -189,8 +194,8 @@ Auto-Renew Grace Period to get the renewal credited; the module does not do that
 | Function | EPP |
 |---|---|
 | RegisterDomain | host check/create for out-of-zone NS; contact reuse/create (only where the suffix takes contacts); `domain:create`, retried once with the other contact model on 2004 / 2003. Guards against WHMCS calling it twice in one request; on 2302 checks whether this order created the domain. Then `domain:update` adds `clientTransferProhibited` (failure only logged) |
-| TransferDomain | `domain:transfer op=request` with the EPP code and the period; if executed at once (1000), finished at once (see TransferSync). After an error `domain:info` and `transfer op=query` tell whether it was executed all the same, see *Security measures* |
-| RenewDomain | `domain:info`; `rgp:restore` first if in redemption; `domain:renew` from the registry expiry date, unless that date (after a restore) is already the ordered years later than `tbldomains.expirydate` (14 days tolerance): then an earlier renewal was executed and its answer lost, and the error asks for a Sync instead of charging again. If `domain:renew` itself gets no answer, one `domain:info` follows at once: a moved expiry date is a success, anything else an error that asks to check the date before retrying |
+| TransferDomain | `domain:transfer op=request` with the EPP code and the period; if executed at once (1000), finished at once (see TransferSync). After an error `domain:info` and `transfer op=query` tell whether it was executed all the same, see *Security measures*; if there was no answer and they cannot tell, the error says how to finish it by hand (*Pending Transfer* in WHMCS) |
+| RenewDomain | `domain:info`; `rgp:restore` first if in redemption; `domain:renew` from the registry expiry date, unless that date (after a restore) is already the ordered years later than `tbldomains.expirydate` (14 days tolerance) and still in the future: then an earlier renewal was executed and its answer lost, and the error asks to correct the WHMCS date instead of charging again. If `domain:renew` itself gets no answer, one `domain:info` follows at once: a moved expiry date is a success, anything else an error that asks to check the date before retrying. That renewal is remembered for 30 days: if the registry date has moved by then, the first retry sends nothing and says so, even after the domain sync has moved the WHMCS date (WHMCS keeps the failed renewal in its module queue) |
 | Get/SaveNameservers | `domain:info`, then add/remove the difference; missing out-of-zone hosts created |
 | Register/Modify/DeleteNameserver | `host:create` / `host:update` / `host:delete` |
 | Get/SaveRegistrarLock | `clientTransferProhibited` |
@@ -199,7 +204,7 @@ Auto-Renew Grace Period to get the renewal credited; the module does not do that
 | GetEPPCode | sets a new random authInfo (write-only at CentralNic) and returns it |
 | RequestDelete | `domain:delete` |
 | Sync | `domain:info`: another registrar's clID → transferred away (an error instead on a 2201 refusal, or if our recorded registrant contact belongs to that same registrar, i.e. the EPP username is not our clID; domains without contacts cannot be told apart this way); contacts recorded for another client are marked shared; `pendingDelete`/redemption → expired; else active + expiry date |
-| TransferSync | `domain:info`: ours (an error if another live WHMCS row or client holds the domain) → `clientTransferProhibited` added if missing and contacts of the old registrar replaced (none on a domain without contacts; failures only logged), completed. The registrant data come from the params, or from WHMCS (`GetClientsDetails`, admin = registrant) when the params have only the domain fields; else `transfer op=query`: rejected / cancelled → failed; otherwise no change |
+| TransferSync | `domain:info`: ours (an error if another live WHMCS row or client holds the domain) → `clientTransferProhibited` added if missing and contacts of the old registrar replaced (none on a domain without contacts; failures only logged), completed. The registrant data come from the params, or from WHMCS (`GetClientsDetails`, HTML-decoded, or the order's registrant contact; admin = registrant) when the params have only the domain fields, as from the WHMCS cron; else `transfer op=query`: rejected / cancelled → failed; otherwise no change |
 | GetDomainInformation | nameservers, expiry, lock, restorable flag |
 | CheckAvailability | `domain:check` (50 per command) for every TLD WHMCS asks; reserved / blocked / premium / claims reasons → reserved |
 | dnssec (client area) | `domain:info` DS list; secDNS add/remove |
@@ -215,4 +220,5 @@ Auto-Renew Grace Period to get the renewal credited; the module does not do that
 | `contact:pc` and `contact:email` are not escaped (a `&` creates an entity reference) | postcode limited to letters, digits, space, `-`; email validated |
 | `eppUpdateDomainRequest` passes a null status message to `createElement()` (deprecated) | `Client::status()` sets an empty message |
 | after a timeout the library reads 5 more times (6 × 30 s), and the next command would read a late answer | `Client` sets the retries to 0 and closes the connection after a transport failure |
+| an answer that is not XML ends in a TypeError when other code has turned on `libxml_use_internal_errors()`; otherwise the library's error handler stays installed | `Connection::writeandread()` throws an `eppException` and restores the error handler |
 | random authInfo helpers may lack a digit or symbol | `Client::randomPassword()` always includes every class (CentralNic rule) |

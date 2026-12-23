@@ -194,12 +194,19 @@ function centralnicepp_TransferDomain($params)
 
         // 1001: pending until the losing registrar approves it, or five days pass; TransferSync then
         // finishes it (lock, contacts). 1000: done at once, so it is finished now.
+        $requestedAt = time();
         try {
             $completed = (int) $client->domainTransfer($domain, $authInfo, $years)->getResultCode() === 1000;
         } catch (\Exception $e) {
             // The request may have been executed all the same: its answer, or that of an earlier try, was lost.
-            $completed = centralnicepp_transferDoneAnyway($client, $domain, $authInfo, $params, $e);
+            $completed = centralnicepp_transferDoneAnyway($client, $domain, $authInfo, $params, $e, $requestedAt);
             if ($completed === null) {
+                if (Client::isTransportError($e)) {
+                    logActivity('centralnicepp TransferDomain ' . $domain . ': ' . $e->getMessage());
+                    throw new CentralNicEppNotice('No answer from CentralNic to the transfer request of ' . $domain . '. Check it at CentralNic: if it is pending'
+                        . ' transfer to us or ours already, set the domain to Pending Transfer in WHMCS and the transfer sync finishes it; a repeated'
+                        . ' request may be refused for its auth code then. Otherwise request the transfer again.', 0, $e);
+                }
                 throw $e;
             }
             logActivity('centralnicepp TransferDomain ' . $domain . ': ' . $e->getMessage() . ' The domain is '
@@ -243,24 +250,35 @@ function centralnicepp_RenewDomain($params)
         }
 
         // Checked after the restore, on the date it left: a restore whose renewal failed is renewed by
-        // the retry, a renewal whose answer was lost is not sent (and charged) again.
+        // the retry, a renewal whose answer was lost is not sent (and charged) again. A date that has passed
+        // is not that of a lost renewal: a domain can be restored for 30 days only, a renewal adds a year.
         $registryExpiry = centralnicepp_date($info->getDomainExpirationDate());
-        $stored = (string) Capsule::table('tbldomains')->where('id', (int) ($params['domainid'] ?? 0))->value('expirydate');
-        if (centralnicepp_alreadyRenewed($registryExpiry, $stored, $years)) {
-            throw new RuntimeException('No renewal was sent: ' . $domain . ' already expires on ' . $registryExpiry . ' at CentralNic, but on '
+        $domainId = (int) ($params['domainid'] ?? 0);
+        $stored = (string) Capsule::table('tbldomains')->where('id', $domainId)->value('expirydate');
+        $inFuture = $registryExpiry > gmdate('Y-m-d');
+        if ($inFuture && centralnicepp_alreadyRenewed($registryExpiry, $stored, $years)) {
+            throw new CentralNicEppNotice('No renewal was sent: ' . $domain . ' already expires on ' . $registryExpiry . ' at CentralNic, but on '
                 . substr($stored, 0, 10) . ' in WHMCS, so this ' . $years . '-year renewal was probably done earlier and its answer lost.'
-                . ' Synchronise the domain (Sync) instead of retrying; renewing again after that adds and charges further years.');
+                . ' Correct the expiry date in WHMCS instead of retrying (the domain sync does it if the domain is Active);'
+                . ' renewing again after that adds and charges further years.');
+        }
+        // Said once: whoever runs it again after this wants a further renewal.
+        if ($inFuture && centralnicepp_lostRenewalDone($domainId, $registryExpiry)) {
+            centralnicepp_setLostRenewal($domainId, null);
+            throw new CentralNicEppNotice('No renewal was sent: ' . $domain . ' expires on ' . $registryExpiry . ' at CentralNic, so its earlier'
+                . ' renewal that got no answer was done (or it was renewed at the registry since). Run the renewal again only to add and be charged for further years.');
         }
 
         try {
             $client->domainRenew($domain, $registryExpiry, $years);
         } catch (\Exception $e) {
-            if (!centralnicepp_renewedAnyway($client, $domain, $registryExpiry, $years, $e)) {
+            if (!centralnicepp_renewedAnyway($client, $domainId, $domain, $registryExpiry, $years, $e)) {
                 throw $e;
             }
             logActivity('centralnicepp RenewDomain ' . $domain . ': ' . $e->getMessage()
                 . ' The expiry date at CentralNic has moved, so the renewal counts as done.');
         }
+        centralnicepp_setLostRenewal($domainId, null);
 
         return ['success' => true];
     } catch (\Exception $e) {
@@ -475,7 +493,7 @@ function centralnicepp_SaveContactDetails($params)
             if (!$roles) {
                 continue;
             }
-            if ($techContact !== '' && $key === $techContact) {
+            if ($techContact !== '' && strtoupper($holder['id']) === $techContact) {
                 $assigned = array_merge($assigned, $roles);
                 continue;
             }

@@ -135,13 +135,22 @@ function centralnicepp_rawLogFile(string $path): ?string
 }
 
 /**
- * The error result of a registrar function. In the client area only registry answers (EPP errors)
- * and input validation messages are shown; anything else (connection, configuration, file paths)
+ * A message written for whoever reads the result, without technical details: centralnicepp_error() passes it
+ * on in the client area too. A renewal paid there must not fail with "Please try again later" when a second
+ * attempt could be charged again.
+ */
+class CentralNicEppNotice extends RuntimeException
+{
+}
+
+/**
+ * The error result of a registrar function. In the client area only registry answers (EPP errors),
+ * input validation messages and notices are shown; anything else (connection, configuration, file paths)
  * goes to the activity log and the client sees a generic message.
  */
 function centralnicepp_error(\Throwable $e, string $context = ''): array
 {
-    if (defined('CLIENTAREA') && !$e instanceof eppException && !$e instanceof InvalidArgumentException) {
+    if (defined('CLIENTAREA') && !$e instanceof eppException && !$e instanceof InvalidArgumentException && !$e instanceof CentralNicEppNotice) {
         logActivity('centralnicepp' . ($context !== '' ? ' ' . $context : '') . ': ' . $e->getMessage());
         return ['error' => centralnicepp_lang('centralnicepp_error_generic', 'The domain registry could not be reached. Please try again later.')];
     }
@@ -360,10 +369,10 @@ function centralnicepp_alreadyRenewed(string $registryExpiry, string $storedExpi
  * error result means that it was not executed.
  *
  * @param string $expiry the registry expiry date before the renewal, YYYY-MM-DD
- * @throws RuntimeException when there was no answer and the renewal is not visible (it may still be
+ * @throws CentralNicEppNotice when there was no answer and the renewal is not visible (it may still be
  *                          executed) or CentralNic cannot be asked, so that nobody retries blindly
  */
-function centralnicepp_renewedAnyway(Client $client, string $domain, string $expiry, int $years, \Throwable $error): bool
+function centralnicepp_renewedAnyway(Client $client, int $domainId, string $domain, string $expiry, int $years, \Throwable $error): bool
 {
     if (!Client::isTransportError($error)) {
         return false;
@@ -377,8 +386,52 @@ function centralnicepp_renewedAnyway(Client $client, string $domain, string $exp
     } catch (\Exception $e) {
         $state = 'It is unknown whether CentralNic renewed ' . $domain . ' (it expired on ' . $expiry . ' before)';
     }
-    throw new RuntimeException($error->getMessage() . ' ' . $state
+    logActivity('centralnicepp RenewDomain ' . $domain . ': ' . $error->getMessage());
+    centralnicepp_setLostRenewal($domainId, ['expiry' => $expiry, 'years' => $years, 'time' => time()]);
+    throw new CentralNicEppNotice('No answer from CentralNic to the renewal. ' . $state
         . ': check its expiry date at CentralNic before retrying, a second renewal is charged again.', 0, $error);
+}
+
+/**
+ * tbldomains_extra name of a renewal that got no answer (JSON: expiry = the registry expiry date before it,
+ * years, time), and how many days it is kept in mind.
+ */
+const CENTRALNICEPP_LOST_RENEWAL = 'centralniceppLostRenewal';
+const CENTRALNICEPP_LOST_RENEWAL_DAYS = 30;
+
+/**
+ * Remembers a renewal that got no answer, or forgets it (null). The domain sync moves the WHMCS expiry date,
+ * so centralnicepp_alreadyRenewed() cannot tell afterwards that it was done, while WHMCS keeps the failed renewal
+ * in its module queue, to be retried with one click. A failure is only logged.
+ */
+function centralnicepp_setLostRenewal(int $domainId, ?array $renewal): void
+{
+    try {
+        Capsule::table('tbldomains_extra')->where('domain_id', $domainId)->where('name', CENTRALNICEPP_LOST_RENEWAL)->delete();
+        if ($renewal !== null) {
+            $now = date('Y-m-d H:i:s');
+            Capsule::table('tbldomains_extra')->insert(['domain_id' => $domainId, 'name' => CENTRALNICEPP_LOST_RENEWAL,
+                'value' => json_encode($renewal), 'created_at' => $now, 'updated_at' => $now]);
+        }
+    } catch (\Exception $e) {
+        logActivity('centralnicepp RenewDomain: the renewal without an answer of domain #' . $domainId . ' could not be recorded: ' . $e->getMessage());
+    }
+}
+
+/**
+ * Whether an earlier renewal of the domain that got no answer was done all the same: the registry expiry
+ * date has moved by its years since.
+ */
+function centralnicepp_lostRenewalDone(int $domainId, string $registryExpiry): bool
+{
+    try {
+        $renewal = json_decode((string) Capsule::table('tbldomains_extra')->where('domain_id', $domainId)
+            ->where('name', CENTRALNICEPP_LOST_RENEWAL)->value('value'), true);
+    } catch (\Exception $e) {
+        return false;
+    }
+    return is_array($renewal) && time() - (int) ($renewal['time'] ?? 0) <= CENTRALNICEPP_LOST_RENEWAL_DAYS * 86400
+        && centralnicepp_alreadyRenewed($registryExpiry, (string) ($renewal['expiry'] ?? ''), (int) ($renewal['years'] ?? 1));
 }
 
 /**
@@ -387,37 +440,54 @@ function centralnicepp_renewedAnyway(Client $client, string $domain, string $exp
 const CENTRALNICEPP_TRANSFER_RETRY_DAYS = 7;
 
 /**
+ * Answers to a transfer request that are given for a request with the right auth code only: not eligible,
+ * pending already, already ours. Any other error, such as a refused login, says nothing about the code.
+ */
+const CENTRALNICEPP_TRANSFER_CODE_ACCEPTED = [2106, 2300, 2304];
+
+/**
  * After a failed transfer request: whether the transfer has gone through (true) or is pending (false)
  * after all, because an answer was lost or this is a retry of such a request; null when neither.
  *
  * Never for a refused auth code, nor for a domain that another WHMCS row or client holds. A pending
- * transfer must have been requested by us. A domain that is ours must have been transferred recently:
- * otherwise ordering the transfer of any domain already with us would hand it to the orderer, whatever
- * the auth code. That goes for a transport error too: the connection may have failed before the request
- * was sent.
+ * transfer must have been requested by us, and a domain that is ours transferred recently. After a
+ * transport error or a refused login nobody has checked the auth code, and a transfer order with any
+ * code must not get a domain that is already with us: a domain that is ours must have been transferred since
+ * the request (its code may have been changed by the transfer), for a pending one the code is checked.
+ *
+ * @param int $requestedAt time() just before the transfer request
  */
-function centralnicepp_transferDoneAnyway(Client $client, string $domain, string $authInfo, array $params, \Throwable $error): ?bool
+function centralnicepp_transferDoneAnyway(Client $client, string $domain, string $authInfo, array $params, \Throwable $error, int $requestedAt): ?bool
 {
     // Pending rows count too: the transfer may be another client's order whose answer was lost.
     if (centralnicepp_isEppError($error, Client::AUTHORIZATION_ERROR) || centralnicepp_isEppError($error, Client::AUTHENTICATION_ERROR)
         || centralnicepp_domainHeldElsewhere($params, $domain, true)) {
         return null;
     }
+    $codeUnchecked = !$error instanceof eppException || !in_array((int) $error->getCode(), CENTRALNICEPP_TRANSFER_CODE_ACCEPTED, true);
+    // 5 minutes for a difference of the clocks
+    $since = $codeUnchecked ? $requestedAt - 300 : time() - CENTRALNICEPP_TRANSFER_RETRY_DAYS * 86400;
     try {
         try {
             $info = $client->domainInfo($domain);
             if ($client->isOurs($info->getDomainClientId())) {
                 $transferred = strtotime((string) $info->getDomainTransferDate());
-                return $transferred !== false && time() - $transferred <= CENTRALNICEPP_TRANSFER_RETRY_DAYS * 86400 ? true : null;
+                return $transferred !== false && $transferred >= $since ? true : null;
             }
         } catch (eppException $e) {
-            // Another registrar's domain may be refused; the transfer query still tells.
+            // Another registrar's domain may be refused (2201); the transfer query still tells.
             if (!centralnicepp_isEppError($e, Client::AUTHORIZATION_ERROR)) {
                 return null;
             }
         }
         $transfer = $client->domainTransferQuery($domain, $authInfo);
-        return $transfer->getTransferStatus() === 'pending' && $client->isOurs($transfer->getTransferRequestClientId()) ? false : null;
+        if ($transfer->getTransferStatus() !== 'pending' || !$client->isOurs($transfer->getTransferRequestClientId())) {
+            return null;
+        }
+        if ($codeUnchecked) {
+            $client->domainInfo($domain, $authInfo);
+        }
+        return false;
     } catch (\Exception $e) {
         return null;
     }
@@ -904,7 +974,7 @@ function centralnicepp_registrantParams(array $params): array
     }
 
     $domainId = (int) ($params['domainid'] ?? 0);
-    $row = Capsule::table('tbldomains')->where('id', $domainId)->first(['id', 'userid']);
+    $row = Capsule::table('tbldomains')->where('id', $domainId)->first(['id', 'userid', 'orderid']);
     if (!$row || (int) $row->userid <= 0) {
         throw new RuntimeException('The WHMCS domain #' . $domainId . ' or its client was not found.');
     }
@@ -914,11 +984,26 @@ function centralnicepp_registrantParams(array $params): array
         throw new RuntimeException('GetClientsDetails failed: ' . ($result['message'] ?? 'no answer'));
     }
     $details = isset($result['client']) && is_array($result['client']) ? $result['client'] + $result : $result;
+    // The order may name another contact of the client as the registrant; RegisterDomain and TransferDomain get
+    // that one. GetClientsDetails has no parameter for it, but loads the WHMCS function that has.
+    $contactId = (int) Capsule::table('tblorders')->where('id', (int) ($row->orderid ?? 0))->value('contactid');
+    if ($contactId > 0) {
+        if (!function_exists('getClientsDetails')) {
+            throw new RuntimeException('The registrant contact #' . $contactId . ' of the order cannot be read.');
+        }
+        $details = getClientsDetails((int) $row->userid, $contactId);
+    }
+    // Stored HTML-encoded; WHMCS decodes only what it passes to the registrar functions itself.
+    $get = function (string $key) use ($details): string {
+        return html_entity_decode((string) ($details[$key] ?? ''), ENT_QUOTES, 'UTF-8');
+    };
 
     $contact = ['userid' => (int) $row->userid];
     foreach (['firstname', 'lastname', 'companyname', 'email', 'address1', 'address2', 'city', 'state', 'postcode'] as $key) {
-        $contact[$key] = (string) ($details[$key] ?? '');
+        $contact[$key] = $get($key);
     }
+    // As WHMCS passes it to RegisterDomain and TransferDomain: the code, not the name.
+    $contact['state'] = $get('statecode') ?: $contact['state'];
     $contact['countrycode'] = (string) ($details['countrycode'] ?? $details['country'] ?? '');
     $contact['fullphonenumber'] = (string) ($details['phonenumberformatted'] ?? $details['phonenumber'] ?? '');
 

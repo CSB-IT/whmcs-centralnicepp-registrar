@@ -112,6 +112,7 @@ during the Auto-Renew Grace Period `domain:info` shows the new expiry date and t
   the drop queue (`domain:info` then gives 2303 "is in the drop queue and will shortly be
   purged"). Otherwise the domain goes to `pendingDelete` with the `redemptionPeriod` RGP status.
 - A restore (`rgp:restore op="request"`) takes effect **at once; no restore report is needed**.
+  It does not move the expiry date (OT&E, 2026-12-23), so a renewal is a separate command.
   Restoring an expired domain needs a renewal of at least one year; some TLDs charge a restore fee.
 - When a deleted domain is finally purged, a poll message confirms it.
 

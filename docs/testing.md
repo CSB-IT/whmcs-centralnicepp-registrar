@@ -5,6 +5,7 @@
 ```bash
 php tests/parse-test.php
 php tests/module-test.php
+php tests/lang-test.php
 php tests/xml-validate.php /path/to/epp-schemas
 ```
 
@@ -27,6 +28,8 @@ php tests/xml-validate.php /path/to/epp-schemas
   expired; 2201 is an error, not a transfer), CheckAvailability (premium, claims and reserved
   names → reserved), and suffixes without contacts (registration without contacts, retry with the
   other model when the list is stale, 2302 check, contact pages, transfer takeover skipped).
+- `lang-test.php` checks that every language file has the same keys and placeholders, and that the keys
+  used in `dnssec.tpl` and in the PHP code exist.
 - `xml-validate.php` builds every EPP command the module sends (login, contact create/update,
   domain check/create/renew/transfer/transfer query/restore/update/delete, DS update, host
   create/update, info) and validates it against CentralNic's XSD bundle. The bundle is downloaded
@@ -86,6 +89,14 @@ on `uk.com` (without contacts); the transfer test was skipped (no second account
 - `transfer op=query` of our own domain without a pending transfer: 2301 "There are no transfer
   requests for this domain name".
 
+Results on 2026-12-23, a new `uk.com` domain of our own: `domain:info` and `transfer op=request` with a
+wrong auth code both answer 2202; with the right one `domain:info` answers 1000 and the transfer request
+2304 "You are already the sponsor for this domain".
+
+Same day, a delete outside the Add Grace Period (`fm` and `uk.com`): `serverHold`, `pendingDelete` and rgp
+`redemptionPeriod`; a restore brings back `ok` at once with the **same expiry date**, and `domain:renew`
+right after it is accepted.
+
 ## 3. WHMCS on OT&E
 
 In a development WHMCS with the module in *Test environment* mode:
@@ -100,7 +111,9 @@ In a development WHMCS with the module in *Test environment* mode:
 - [ ] transfer in from a second OT&E account; contacts replaced after TransferSync
 - [ ] a premium name (OT&E has the production premium data) shows as unavailable in the order form
 - [ ] client area DNSSEC page: add and remove a DS record
-- [ ] domain sync and transfer sync cron
+- [ ] domain sync and transfer sync cron; transfer order of a client with a `&` in the company name, and one with
+      another contact as the registrant: the new registrant contact has the right data
+- [ ] cut the connection during a renewal, run the domain sync, retry it in the module queue: not charged again
 - [ ] the OT&E account's renewal policy is *auto-delete*, like production
 - [ ] a domain left unpaid after expiry goes to `pendingDelete` / redemption; Sync marks it expired;
       a WHMCS renewal afterwards restores and renews it (new expiry = old expiry + the ordered years)
@@ -116,10 +129,10 @@ Settle them with the OT&E run or CentralNic support:
 |---|---|---|
 | Is the `CLIENTAREA` constant defined on client area module calls (management check, generic errors)? | the management check runs unless `ADMINAREA` or the command line is recognised; the generic errors only when `CLIENTAREA` is defined | change nameservers as a client on a non-Active domain row |
 | Does the WHMCS Smarty accept `nofilter` in `dnssec.tpl`? | expected (Smarty 3.1) | open the DNSSEC page |
-| Is a renewal needed after restoring an expired domain, or does the restore include it? | restore, then renew the ordered years from the old expiry date | renew an auto-deleted domain on OT&E |
 | Exactly when does an unrenewed domain go to pendingDelete on auto-delete (at the expiry time, or at a daily run)? | a renewal before the expiry date is assumed to be in time; after that RenewDomain restores | let an OT&E domain expire |
 | Exact `domain:check` reasons for reserved, blocked, premium and claims names (CentralNic cuts reasons to 32 characters) | matched by keywords → *reserved*; any other unavailable reason → *registered* (also unavailable) | check such names on OT&E |
 | Does `domain:info` of a non-sponsored domain return the clID (Sync), or 2201? | another registrar's clID → *transferred away*; 2201 → error | `domain:info` of a domain of a second OT&E account |
 | Does `transfer op=query` work for the gaining registrar without authInfo? | if not, TransferSync waits until the domain is ours | step 9 of the smoke test |
+| Does the auth code stay valid after a transfer to us? | not assumed: after a lost answer a domain that is ours counts by its transfer date; a later retry is refused (2202) if the code was changed | the probe after step 9 of the smoke test |
 | How soon are unlinked contacts purged? | contacts on `pendingDelete` are never reused | status probe in step 7 (no `pendingDelete` right after the unlink) |
 | Do existing domains on a suffix without contacts (registered before, or transferred in) still carry contacts? | contacts shown and saved as usual if the domain has a registrant; the registry may refuse the save | `domain:info` of such a domain in production |

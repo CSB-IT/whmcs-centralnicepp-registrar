@@ -34,13 +34,26 @@ class FakeConnection extends Connection
     }
 }
 
+/** The library's own request handling, on an answer that is not XML. */
+class UnreadableConnection extends Connection
+{
+    public $unreadable;
+    public function __construct(string $command) { parent::__construct(); $this->unreadable = $command; }
+    public function connect($hostname = null, $port = null) { return $this->connected = true; }
+    public function login($usecdata = false) { return $this->unreadable === 'login' ? parent::login($usecdata) : $this->loggedin = true; }
+    public function logout() { return true; }
+    public function write($content) { return true; }
+    public function read($nonBlocking = false) { return '<epp><respon'; }
+}
+
 class FakeClient extends Client {
     public $domains = []; public $contacts = []; public $calls = []; public $seq = 0;
     public $transferError = null; public $transferQuery = null; public $loseRenewAnswer = false; public $renewError = null; public $infoErrorAfterRenew = null; private $infoError = null;
     /** @var FakeConnection[] connections opened by commands this class does not fake (hostInfo(), hello()) */
-    public $connections = []; public $nextFail = [];
+    public $connections = []; public $nextFail = []; public $nextConnection = null;
+    public $updateError = null; public $contactUpdateError = null;
     public function __construct(string $username = 'H1234567') { parent::__construct(['username' => $username, 'password' => 'x']); }
-    protected function newConnection(): Connection { $c = new FakeConnection(); $c->fail = $this->nextFail; $this->nextFail = []; return $this->connections[] = $c; }
+    protected function newConnection(): Connection { if ($c = $this->nextConnection) { $this->nextConnection = null; return $c; } $c = new FakeConnection(); $c->fail = $this->nextFail; $this->nextFail = []; return $this->connections[] = $c; }
     private function xml($inner, $ext = '') { return '<?xml version="1.0"?><epp xmlns="urn:ietf:params:xml:ns:epp-1.0"><response><result code="1000"><msg>ok</msg></result><resData>' . $inner . '</resData>' . ($ext ? "<extension>$ext</extension>" : '') . '<trID><svTRID>x</svTRID></trID></response></epp>'; }
     private function load($class, $xml) { $r = new $class(); $r->loadXML($xml); $r->setXpath(['urn:ietf:params:xml:ns:domain-1.0' => 'domain', 'urn:ietf:params:xml:ns:contact-1.0' => 'contact', 'urn:ietf:params:xml:ns:host-1.0' => 'host']); $r->setXpath(['urn:ietf:params:xml:ns:secDNS-1.1' => 'secDNS', 'urn:ietf:params:xml:ns:rgp-1.0' => 'rgp']); return $r; }
     public function domainInfo(string $domain, ?string $authInfo = null): InfoDomainResponse {
@@ -49,6 +62,8 @@ class FakeClient extends Client {
         if ($this->authErrors) throw new eppException('Authorization error', 2201);
         if (!isset($this->domains[$domain])) throw new eppException('Object does not exist', 2303);
         $d = $this->domains[$domain];
+        // As on OT&E: a wrong auth code is refused on our own domains too, a missing one is not.
+        if ($authInfo !== null && isset($d['pw']) && $authInfo !== $d['pw']) throw new eppException('Error 2202: Invalid authorisation code.', 2202);
         $c = ''; foreach ($d['contacts'] as $t => $ids) foreach ($ids as $id) $c .= "<domain:contact type=\"$t\">$id</domain:contact>";
         $s = ''; foreach ($d['status'] ?? ['ok'] as $st) $s .= "<domain:status s=\"$st\"/>";
         $rgp = ''; foreach ($d['rgp'] ?? [] as $st) $rgp .= "<rgp:rgpStatus s=\"$st\"/>";
@@ -66,8 +81,9 @@ class FakeClient extends Client {
         return $this->load(InfoContactResponse::class, $this->xml("<contact:infData xmlns:contact=\"urn:ietf:params:xml:ns:contact-1.0\"><contact:id>$id</contact:id>$status<contact:postalInfo type=\"int\"><contact:name>{$e($c['name'])}</contact:name>" . ($c['org'] !== '' ? "<contact:org>{$e($c['org'])}</contact:org>" : '') . "<contact:addr>$streets<contact:city>{$e($c['city'])}</contact:city>" . ($c['sp'] !== '' ? "<contact:sp>{$e($c['sp'])}</contact:sp>" : '') . "<contact:pc>{$e($c['pc'])}</contact:pc><contact:cc>{$c['cc']}</contact:cc></contact:addr></contact:postalInfo>" . ($c['voice'] !== '' ? "<contact:voice>{$c['voice']}</contact:voice>" : '') . "<contact:email>{$c['email']}</contact:email><contact:clID>{$c['clID']}</contact:clID></contact:infData>"));
     }
     public function contactCreate(array $data): string { $id = 'NEW-' . (++$this->seq); $this->calls[] = "ccreate $id"; $this->contacts[$id] = $data + ['clID' => 'H1234567']; return $id; }
-    public function contactUpdate(string $id, array $data) { $this->calls[] = "cupdate $id"; $this->contacts[strtoupper($id)] = $data + ['clID' => 'H1234567']; }
+    public function contactUpdate(string $id, array $data) { $this->calls[] = "cupdate $id"; if ($this->contactUpdateError) throw $this->contactUpdateError; $this->contacts[strtoupper($id)] = $data + ['clID' => 'H1234567']; }
     public function domainUpdate(string $domain, ?eppDomain $add = null, ?eppDomain $remove = null, ?eppDomain $change = null) {
+        if ($this->updateError) throw $this->updateError;
         $desc = [];
         foreach ([[$remove, 'rem'], [$add, 'add']] as [$obj, $op]) {
             if (!$obj) continue;
@@ -144,15 +160,15 @@ $base = ['sld' => 'example', 'tld' => 'xyz', 'domainid' => 7, 'regperiod' => 1, 
 $only = function (array $calls, string $prefix) { return array_values(array_filter($calls, function ($c) use ($prefix) { return strpos($c, $prefix) === 0; })); };
 
 if ($onlyD) {
-// D: configured registrar tech contact is never changed
-$c = $fresh(['TechContact' => 'REG-TECH']);
+// D: configured registrar tech contact is never changed (an id of digits only is an int as an array key)
+$c = $fresh(['TechContact' => '1234567']);
 $c->contacts['WH-X'] = cdata('Janos', 'Kovacs', 'd1@example.com') + ['clID' => 'H1234567'];
 owned('WH-X', 5, 'd1@example.com');
-$c->contacts['REG-TECH'] = cdata('Host', 'Master', 'noc@registrar.example') + ['clID' => 'H1234567'];
-$c->domains['example.xyz'] = ['registrant' => 'WH-X', 'contacts' => ['admin' => ['WH-X'], 'tech' => ['REG-TECH']], 'clID' => 'H1234567', 'exDate' => '2027-01-10'];
+$c->contacts['1234567'] = cdata('Host', 'Master', 'noc@registrar.example') + ['clID' => 'H1234567'];
+$c->domains['example.xyz'] = ['registrant' => 'WH-X', 'contacts' => ['admin' => ['WH-X'], 'tech' => ['1234567']], 'clID' => 'H1234567', 'exDate' => '2027-01-10'];
 $p = person('Janos', 'Kovacs', 'd1@example.com', 'Szeged');
 $r = centralnicepp_SaveContactDetails($base + ['contactdetails' => ['Registrant' => $p, 'Admin' => $p, 'Tech' => person('Evil', 'Change', 'x@example.com')]]);
-$check('D tech kept, WH-X updated', ($r['success'] ?? false) && $only($c->calls, 'cupdate') === ['cupdate WH-X'] && !$only($c->calls, 'dupdate') && $c->contacts['REG-TECH']['email'] === 'noc@registrar.example', json_encode([$r, $c->calls]));
+$check('D tech kept, WH-X updated', ($r['success'] ?? false) && $only($c->calls, 'cupdate') === ['cupdate WH-X'] && !$only($c->calls, 'dupdate') && $c->contacts['1234567']['email'] === 'noc@registrar.example', json_encode([$r, $c->calls]));
 
     echo $fail ? "$fail failed\n" : "all passed\n";
     exit($fail ? 1 : 0);
@@ -231,6 +247,35 @@ $c = $own('b8@example.com', ['registrant' => 'OLD-R', 'contacts' => ['admin' => 
 $r = centralnicepp_SaveContactDetails($base + ['contactdetails' => ['Registrant' => person('Janos', 'Kovacs', 'b8@example.com'), 'Admin' => person('Janos', 'Kovacs', 'b8@example.com', 'Eger')]]);
 $check('B4 the registrant gets a contact with the entered address', ($r['success'] ?? false) && $c->domains['example.xyz']['registrant'] === 'NEW-1' && $c->contacts['NEW-1']['city'] === 'Budapest' && $c->contacts['WH-X']['city'] === 'Eger', json_encode([$r, $c->calls]));
 
+// B5: a save that fails half-way: what is left behind, and the retry
+$refused = new eppException('Object status prohibits operation', 2304);
+$p = person('Anna', 'Nagy', 'b9@example.com');
+$save = $base + ['contactdetails' => ['Registrant' => $p, 'Admin' => $p, 'Tech' => $p]];
+$c = $own('b9-old@example.com');
+$before = $c->domains['example.xyz'];
+$c->updateError = $refused;
+$r = centralnicepp_SaveContactDetails($save);
+$check('B5 domain:update refused -> error, domain unchanged, the new contact is recorded for the client', isset($r['error']) && $c->domains['example.xyz'] === $before && count($only($c->calls, 'ccreate')) === 1 && centralnicepp_contactOwner('NEW-1') === 5, json_encode([$r, $c->calls]));
+$c->updateError = null;
+$r = centralnicepp_SaveContactDetails($save);
+$check('B5 ... and the retry uses that contact', ($r['success'] ?? false) && $c->domains['example.xyz']['registrant'] === 'NEW-1' && count($only($c->calls, 'ccreate')) === 1, json_encode([$r, $c->calls]));
+$c = $own('b10-old@example.com');
+$p = person('Anna', 'Nagy', 'b10@example.com');
+$c->contacts['WH-Y'] = cdata('Anna', 'Nagy', 'b10@example.com') + ['clID' => 'H1234567'];
+owned('WH-Y', 5, 'b10@example.com', 'example.xyz');
+$r = centralnicepp_SaveContactDetails($base + ['contactdetails' => ['Registrant' => $p, 'Admin' => $p, 'Tech' => $p]]);
+$check('B5 ... in a later request too (found in the contacts table)', ($r['success'] ?? false) && $c->domains['example.xyz']['registrant'] === 'WH-Y' && !$only($c->calls, 'ccreate'), json_encode([$r, $c->calls]));
+$c = $own('b11@example.com', ['registrant' => 'OLD-R']);
+$c->contactUpdateError = $refused;
+$moved = person('Janos', 'Kovacs', 'b11@example.com', 'Eger');
+$save = $base + ['contactdetails' => ['Registrant' => person('Anna', 'Nagy', 'b11-new@example.com'), 'Admin' => $moved, 'Tech' => $moved]];
+$r = centralnicepp_SaveContactDetails($save);
+$check('B5 contact:update refused after the domain:update -> error, the registrant is changed already', isset($r['error']) && $c->domains['example.xyz']['registrant'] === 'NEW-1' && $c->contacts['WH-X']['city'] === 'Budapest', json_encode([$r, $c->calls]));
+$c->contactUpdateError = null;
+$c->calls = [];
+$r = centralnicepp_SaveContactDetails($save);
+$check('B5 ... and the retry sends only the missing contact:update', ($r['success'] ?? false) && !preg_grep('/^(ccreate|dupdate)/', $c->calls) && $only($c->calls, 'cupdate') === ['cupdate WH-X'] && $c->contacts['WH-X']['city'] === 'Eger', json_encode([$r, $c->calls]));
+
 // C: transferred domain, all contacts foreign -> one new contact of ours for all roles, billing untouched by save
 $c = $fresh();
 $c->contacts['OLD-R'] = cdata('X', 'Y', 'old@example.com') + ['clID' => 'H999'];
@@ -254,7 +299,9 @@ $c->domains['example.xyz'] = ['registrant' => 'WH-X', 'contacts' => [], 'clID' =
 $r = centralnicepp_RenewDomain($base);
 $check('E2 restore then renew from the old expiry', $only($c->calls, 'drestore') === ['drestore example.xyz'] && $only($c->calls, 'drenew') === ['drenew example.xyz 2026-01-10 1'], json_encode($c->calls));
 
-// U: renewal, with the WHMCS expiry date as the reference
+// U: renewal, with the WHMCS expiry date as the reference. The dates are in the future whenever this runs.
+$y = (int) gmdate('Y') + 1;
+$next = ($y + 1) . '-01-10';
 $renew = function (string $registry, string $stored, array $domain = []) use ($fresh) {
     $c = $fresh();
     $c->domains['example.xyz'] = $domain + ['registrant' => 'WH-X', 'contacts' => [], 'clID' => 'H1234567', 'exDate' => $registry];
@@ -262,41 +309,70 @@ $renew = function (string $registry, string $stored, array $domain = []) use ($f
     return $c;
 };
 $lost = new eppException('Empty XML document when receiving data!');
-$c = $renew('2027-01-10', '2027-01-08');
+$c = $renew("$y-01-10", "$y-01-08");
 $c->loseRenewAnswer = true;
 $r = centralnicepp_RenewDomain($base);
-$check('U answer lost, the expiry date has moved -> success, sent once', ($r['success'] ?? false) && !isset($r['error']) && $c->calls === ['info example.xyz', 'drenew example.xyz 2027-01-10 1', 'info example.xyz'], json_encode([$r, $c->calls]));
-$c = $renew('2027-01-10', '2027-01-10');
+$check('U answer lost, the expiry date has moved -> success, sent once', ($r['success'] ?? false) && !isset($r['error']) && $c->calls === ['info example.xyz', "drenew example.xyz $y-01-10 1", 'info example.xyz'], json_encode([$r, $c->calls]));
+$c = $renew("$y-01-10", "$y-01-10");
 $c->renewError = $lost;
 $r = centralnicepp_RenewDomain($base);
-$check('U no answer, the expiry date has not moved -> error with a warning, not repeated', strpos($r['error'] ?? '', $lost->getMessage()) === 0 && strpos($r['error'], 'before retrying') !== false && !isset($r['success']) && count($only($c->calls, 'drenew')) === 1, json_encode([$r, $c->calls]));
+$check('U no answer, the expiry date has not moved -> error with a warning, not repeated', strpos($r['error'] ?? '', 'No answer from CentralNic') === 0 && strpos($r['error'], 'before retrying') !== false && !isset($r['success']) && count($only($c->calls, 'drenew')) === 1, json_encode([$r, $c->calls]));
 $c->renewError = null;
 $check('U ... and the retry renews', (centralnicepp_RenewDomain($base)['success'] ?? false) && count($only($c->calls, 'drenew')) === 2, json_encode($c->calls));
-$c = $renew('2027-01-10', '2027-01-10');
+$c = $renew("$y-01-10", "$y-01-10");
 $c->renewError = new eppException('Object status prohibits operation', 2304);
 $r = centralnicepp_RenewDomain($base);
-$check('U EPP error -> the error, no second domain:info', isset($r['error']) && !isset($r['success']) && $c->calls === ['info example.xyz', 'drenew example.xyz 2027-01-10 1'], json_encode([$r, $c->calls]));
-$c = $renew('2027-01-10', '2027-01-08');
+$check('U EPP error -> the error, no second domain:info', isset($r['error']) && !isset($r['success']) && $c->calls === ['info example.xyz', "drenew example.xyz $y-01-10 1"], json_encode([$r, $c->calls]));
+$c = $renew("$y-01-10", "$y-01-08");
 $c->loseRenewAnswer = true;
 $c->infoErrorAfterRenew = $lost;
 $r1 = centralnicepp_RenewDomain($base);
 $c->loseRenewAnswer = false;
 $c->infoErrorAfterRenew = null;
 $r2 = centralnicepp_RenewDomain($base);
-$check('U answer lost and CentralNic cannot be asked -> error says so; retry not renewed again, message asks for a sync', isset($r2['error']) && strpos($r1['error'] ?? '', 'unknown whether') !== false && $only($c->calls, 'drenew') === ['drenew example.xyz 2027-01-10 1'] && strpos($r2['error'], 'Synchronise') !== false, json_encode([$r1, $r2, $c->calls]));
-Capsule::$data['tbldomains'][0]['expirydate'] = '2028-01-10';
+$check('U answer lost and CentralNic cannot be asked -> error says so; retry not renewed again, message says what to do', isset($r2['error']) && strpos($r1['error'] ?? '', 'unknown whether') !== false && $only($c->calls, 'drenew') === ["drenew example.xyz $y-01-10 1"] && strpos($r2['error'], 'Correct the expiry date in WHMCS') !== false, json_encode([$r1, $r2, $c->calls]));
+// The domain sync moves the WHMCS date, and WHMCS keeps the failed renewal in its module queue with a retry button.
+Capsule::$data['tbldomains'][0]['expirydate'] = $next;
 $r = centralnicepp_RenewDomain($base);
-$check('U after the sync the next renewal is sent', ($r['success'] ?? false) && array_slice($only($c->calls, 'drenew'), -1) === ['drenew example.xyz 2028-01-10 1'], json_encode([$r, $c->calls]));
-$c = $renew('2027-01-10', '0000-00-00');
+$check('U retry after the sync -> still not renewed again', strpos($r['error'] ?? '', 'No renewal was sent') === 0 && count($only($c->calls, 'drenew')) === 1, json_encode([$r, $c->calls]));
+$r = centralnicepp_RenewDomain($base);
+$check('U ... told once, a renewal after that is sent', ($r['success'] ?? false) && array_slice($only($c->calls, 'drenew'), -1) === ["drenew example.xyz $next 1"], json_encode([$r, $c->calls]));
+$check('U ... and nothing is left behind', !array_filter(Capsule::$data['tbldomains_extra'] ?? []), json_encode(Capsule::$data));
+$c = $renew("$y-01-10", "$y-01-10");
+$c->renewError = $lost;
+centralnicepp_RenewDomain($base);
+$check('U lost renewal remembered with the date before it', count(Capsule::$data['tbldomains_extra']) === 1 && strpos(reset(Capsule::$data['tbldomains_extra'])['value'], "$y-01-10") !== false, json_encode(Capsule::$data));
+$c->domains['example.xyz']['exDate'] = Capsule::$data['tbldomains'][0]['expirydate'] = $next;
+$key = array_key_first(Capsule::$data['tbldomains_extra']);
+Capsule::$data['tbldomains_extra'][$key]['value'] = json_encode(['time' => time() - 31 * 86400] + json_decode(Capsule::$data['tbldomains_extra'][$key]['value'], true));
+$c->renewError = null;
+$check('U a lost renewal of more than 30 days ago does not stop the next one', (centralnicepp_RenewDomain($base)['success'] ?? false), json_encode($c->calls));
+// Not done, renewed by the retry, and paid for once more within the 30 days.
+$c = $renew("$y-01-10", "$y-01-10");
+$c->renewError = $lost;
+centralnicepp_RenewDomain($base);
+$c->renewError = null;
+centralnicepp_RenewDomain($base);
+Capsule::$data['tbldomains'][0]['expirydate'] = $next;
+$r = centralnicepp_RenewDomain($base);
+$check('U lost renewal made up for by the retry -> a further one is not stopped', ($r['success'] ?? false) && count($only($c->calls, 'drenew')) === 3, json_encode([$r, $c->calls]));
+$c = $renew("$y-01-10", '0000-00-00');
 $check('U no WHMCS date -> renewed as before', (centralnicepp_RenewDomain($base)['success'] ?? false) && count($only($c->calls, 'drenew')) === 1);
-$c = $renew('2027-01-10', '2027-01-10', ['rgp' => ['redemptionPeriod'], 'status' => ['pendingDelete']]);
+$c = $renew("$y-01-10", "$y-01-10", ['rgp' => ['redemptionPeriod'], 'status' => ['pendingDelete']]);
 $c->loseRenewAnswer = true;
 centralnicepp_RenewDomain($base);
 $c->loseRenewAnswer = false;
 $r = centralnicepp_RenewDomain($base);
-$check('U redemption: restored, renewed once, retry refused', isset($r['error']) && $only($c->calls, 'drestore') === ['drestore example.xyz'] && $only($c->calls, 'drenew') === ['drenew example.xyz 2027-01-10 1'], json_encode([$r, $c->calls]));
-$c = $renew('2027-01-10', '2027-01-10');
+$check('U redemption: restored, renewed once, retry refused', isset($r['error']) && $only($c->calls, 'drestore') === ['drestore example.xyz'] && $only($c->calls, 'drenew') === ["drenew example.xyz $y-01-10 1"], json_encode([$r, $c->calls]));
+$c = $renew("$y-01-10", "$y-01-10");
 $check('U restored earlier, renewal not sent then -> renewed now', (centralnicepp_RenewDomain($base)['success'] ?? false) && !$only($c->calls, 'drestore') && count($only($c->calls, 'drenew')) === 1);
+
+// An expiry date that has passed is not that of a lost renewal, however old the WHMCS date is: the restore is
+// charged, and without the renewal the domain is deleted again.
+$expired = gmdate('Y-m-d', time() - 10 * 86400);
+$c = $renew($expired, gmdate('Y-m-d', strtotime("$expired -1 year")), ['rgp' => ['redemptionPeriod'], 'status' => ['pendingDelete']]);
+$r = centralnicepp_RenewDomain($base);
+$check('U expired and a year behind in WHMCS -> restored and renewed', ($r['success'] ?? false) && $only($c->calls, 'drestore') && $only($c->calls, 'drenew') === ["drenew example.xyz $expired 1"], json_encode([$r, $c->calls]));
 
 // F: registration -> contacts created, create sent with them
 $c = $fresh();
@@ -356,6 +432,28 @@ $d = $c->domains['moved.xyz'];
 $new = $c->contacts[$d['registrant']] ?? [];
 $check('H2 domain-only params -> data from WHMCS, contacts replaced, locked', ($r['completed'] ?? false) && $d['registrant'] === 'NEW-1' && ($new['email'] ?? '') === 'eva@example.com'
     && ($new['voice'] ?? '') === '+36.301112222' && centralnicepp_contactOwner('NEW-1') === 5 && $d['contacts'] == ['admin' => ['NEW-1'], 'tech' => ['NEW-1']] && $d['status'] === ['clientTransferProhibited'], json_encode([$r, $d, $new, $c->calls]));
+
+// H3: WHMCS stores client data HTML-encoded and decodes it for the registrar functions only, not for GetClientsDetails;
+// an order may name another contact of the client as the registrant, as RegisterDomain and TransferDomain get it
+$sync = function (array $details) use ($fresh) {
+    $c = $fresh();
+    $c->contacts['OLD-R'] = cdata('X', 'Y', 'old@example.com') + ['clID' => 'H999'];
+    $c->domains['moved.xyz'] = ['registrant' => 'OLD-R', 'contacts' => ['admin' => ['OLD-R'], 'tech' => ['OLD-T']], 'clID' => 'H1234567', 'exDate' => '2028-03-01'];
+    Capsule::$data['tbldomains'] = [['orderid' => 3] + row(8, 5, 'moved.xyz', 'Pending Transfer')];
+    Capsule::$data['tblorders'] = [['id' => 3, 'contactid' => 0]];
+    $GLOBALS['localapi']['GetClientsDetails'][5]['client'] = $details + $GLOBALS['localapi']['GetClientsDetails'][5]['client'];
+    return $c;
+};
+$c = $sync(['firstname' => 'Pat', 'lastname' => 'O&#039;Brien', 'companyname' => 'Smith &amp; Sons', 'address1' => '1 &quot;A&quot; Street', 'state' => 'California', 'statecode' => 'CA']);
+centralnicepp_TransferSync(['domainid' => 8, 'sld' => 'moved', 'tld' => 'xyz']);
+$new = $c->contacts[$c->domains['moved.xyz']['registrant']];
+$check('H3 HTML-encoded client data -> decoded', $new['name'] === "Pat O'Brien" && $new['org'] === 'Smith & Sons' && $new['streets'] === ['1 "A" Street'] && $new['sp'] === 'CA', json_encode($new));
+$c = $sync([]);
+Capsule::$data['tblorders'][0]['contactid'] = 11;
+$GLOBALS['clientsdetails'] = ['5:11' => ['firstname' => 'Zoe', 'lastname' => 'Other', 'email' => 'zoe@example.com', 'companyname' => 'Other &amp; Co'] + $GLOBALS['localapi']['GetClientsDetails'][5]['client']];
+centralnicepp_TransferSync(['domainid' => 8, 'sld' => 'moved', 'tld' => 'xyz']);
+$new = $c->contacts[$c->domains['moved.xyz']['registrant']];
+$check('H3 the registrant contact of the order is used', $new['name'] === 'Zoe Other' && $new['org'] === 'Other & Co' && $new['email'] === 'zoe@example.com', json_encode($new));
 Capsule::$data['tbldomains'] = [];
 
 // T: TransferDomain 1000 -> finished at once; 1001 -> nothing until TransferSync
@@ -372,7 +470,7 @@ $r = centralnicepp_TransferDomain(['sld' => 'moved', 'eppcode' => 'Auth1'] + $re
 $check('T pending transfer -> nothing changed yet', ($r['success'] ?? false) && !$only($c->calls, 'dupdate') && !$only($c->calls, 'ccreate'), json_encode([$r, $c->calls]));
 
 // T2: a failed transfer request that went through all the same -> success; anything else stays an error
-$foreign = ['registrant' => 'OLD-R', 'contacts' => ['admin' => ['OLD-R'], 'tech' => ['OLD-T']], 'clID' => 'H999', 'exDate' => '2028-03-01'];
+$foreign = ['registrant' => 'OLD-R', 'contacts' => ['admin' => ['OLD-R'], 'tech' => ['OLD-T']], 'clID' => 'H999', 'exDate' => '2028-03-01', 'pw' => 'Auth1'];
 $ours = ['clID' => 'H1234567'] + $foreign;
 $ago = function ($days) { return gmdate('Y-m-d\TH:i:s.0\Z', time() - $days * 86400); };
 $pendingError = new eppException('Object pending transfer', 2300);
@@ -389,6 +487,12 @@ foreach ([
     'no connection, ours for long' => [new RuntimeException('Could not connect'), ['trDate' => $ago(60)] + $ours, null, null, false],
     '2106, ours, never transferred' => [new eppException('Not eligible for transfer', 2106), $ours, null, null, false],
     '2202 wrong auth code, ours' => [new eppException('Invalid authorization information', 2202), ['trDate' => $ago(0)] + $ours, null, null, false],
+    'answer lost, ours since, auth code changed by the transfer' => [$lost, ['trDate' => $ago(0), 'pw' => 'Other1'] + $ours, null, null, true],
+    'login refused (2502), ours since 3 days' => [new eppException('Session limit exceeded', 2502), ['trDate' => $ago(3)] + $ours, null, null, false],
+    'answer lost, ours since before the request' => [$lost, ['trDate' => $ago(0.01)] + $ours, null, null, false],
+    'no connection, ours since 3 days' => [new RuntimeException('Could not connect'), ['trDate' => $ago(3)] + $ours, null, null, false],
+    '2304 already the sponsor, ours since 3 days' => [new eppException('You are already the sponsor for this domain', 2304), ['trDate' => $ago(3)] + $ours, null, null, true],
+    'answer lost, pending by us, wrong auth code' => [$lost, ['pw' => 'Other1'] + $foreign, $byUs, null, false],
     'answer lost, ours, but another client holds it' => [$lost, ['trDate' => $ago(0)] + $ours, null, row(40, 6, 'moved.xyz'), false],
     '2106, ours since, by another client\'s pending order' => [new eppException('Not eligible for transfer', 2106), ['trDate' => $ago(0.05)] + $ours, null, row(40, 6, 'moved.xyz', 'Pending'), false],
 ] as $label => [$error, $state, $query, $row, $wantOk]) {
@@ -400,7 +504,8 @@ foreach ([
     Capsule::$data['tbldomains'] = array_values(array_filter([row(20, 5, 'moved.xyz', 'Pending Transfer'), $row]));
     $r = centralnicepp_TransferDomain($tr);
     $finished = $c->domains['moved.xyz']['registrant'] !== 'OLD-R';
-    $check("T2 $label -> " . ($wantOk ? 'success' : 'error'), ($wantOk ? $r === ['success' => true] : $r === ['error' => $error->getMessage()])
+    $check("T2 $label -> " . ($wantOk ? 'success' : 'error'), ($wantOk ? $r === ['success' => true] : (Client::isTransportError($error)
+            ? strpos($r['error'] ?? '', 'No answer from CentralNic to the transfer request') === 0 && !isset($r['success']) : $r === ['error' => $error->getMessage()]))
         && count($only($c->calls, 'dtransfer')) === 1 && $finished === ($wantOk && ($state['clID'] ?? '') === 'H1234567'), json_encode([$r, $c->calls]));
 }
 
@@ -465,6 +570,28 @@ foreach (['timeout' => [new eppException('Empty XML document when receiving data
         && count(array_keys($c->connections[0]->log, 'eppInfoHostRequest', true)) === ($dropped ? 1 : 2), json_encode($c->connections[0]->log));
 }
 
+// An answer that is not XML, when other code of the process has turned libxml's internal errors on: the library
+// fails with a TypeError, which the module functions (catch \Exception) would not catch.
+// Off, the library's error handler throws, and stayed installed for the rest of the process.
+$internal = libxml_use_internal_errors();
+foreach ([['login', true], ['command', true], ['command', false]] as [$command, $on]) {
+    libxml_use_internal_errors($on);
+    $handler = set_error_handler(null);
+    restore_error_handler();
+    $c = new FakeClient();
+    $c->nextConnection = new UnreadableConnection($command);
+    $thrown = null;
+    try { $c->hostInfo('ns1.example.net'); } catch (\Throwable $e) { $thrown = $e; }
+    $after = set_error_handler(null);
+    restore_error_handler();
+    $check("K unreadable answer to the $command, libxml internal errors " . ($on ? 'on' : 'off') . ' -> error handler as before', $after === $handler);
+    $r = $c->hostInfo('ns1.example.net');
+    $check("K unreadable answer to the $command -> transport error as an \\Exception, next command on a new connection", $thrown instanceof \Exception && Client::isTransportError($thrown)
+        && $r->getResultCode() == 1000 && count($c->connections) === 1, $thrown ? get_class($thrown) . ': ' . $thrown->getMessage() : 'nothing thrown');
+}
+libxml_clear_errors();
+libxml_use_internal_errors($internal);
+
 // O: management check (the command line is exempt, so the environment is passed in)
 $allowed = function (int $id, string $sapi) { try { centralnicepp_assertClientMayManage(['domainid' => $id], $sapi); return true; } catch (InvalidArgumentException $e) { return false; } };
 $fresh();
@@ -526,6 +653,18 @@ $r = centralnicepp_SaveContactDetails($nb + ['contactdetails' => ['Registrant' =
 $check('M SaveContactDetails -> message, nothing sent', isset($r['error']) && !$only($c->calls, 'ccreate') && !$only($c->calls, 'dupdate'), json_encode([$r, $c->calls]));
 $r = centralnicepp_TransferSync($nb + $reg);
 $check('M TransferSync completed, no contact takeover, only the lock', ($r['completed'] ?? false) && !$only($c->calls, 'ccreate') && $only($c->calls, 'dupdate') === ['dupdate nocon.uk.com: add status clientTransferProhibited'], json_encode([$r, $c->calls]));
+
+// V: in the client area the renewal warnings are not replaced by "Please try again later" (CLIENTAREA stays
+// defined from here on)
+define('CLIENTAREA', true);
+$c = $renew("$y-01-10", "$y-01-10");
+$c->renewError = new RuntimeException('Could not connect to ssl://host with /path/client.key');
+$r = centralnicepp_RenewDomain($base);
+$check('V no answer -> the warning, without the connection details', strpos($r['error'] ?? '', 'before retrying') !== false && strpos($r['error'], '/path') === false, json_encode($r));
+$renew($next, "$y-01-10");
+$r = centralnicepp_RenewDomain($base);
+$check('V already renewed -> the warning', strpos($r['error'] ?? '', 'Correct the expiry date in WHMCS') !== false, json_encode($r));
+$check('V other failures stay generic', strpos(centralnicepp_error(new RuntimeException('secret path'))['error'], 'secret') === false);
 
 // Scenario D in its own process (other settings).
 passthru(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg(__FILE__) . ' --only-d', $dExit);

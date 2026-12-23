@@ -35,6 +35,7 @@ jobs:
         run: |
           php tests/parse-test.php
           php tests/module-test.php
+          php tests/lang-test.php
 
       - name: Build the package
         run: bin/build-release.sh "$GITHUB_REF_NAME" "$GITHUB_REF_NAME"
@@ -47,6 +48,7 @@ jobs:
           cp -R tests "$pkg/centralnicepp/"
           php "$pkg/centralnicepp/tests/parse-test.php"
           php "$pkg/centralnicepp/tests/module-test.php"
+          php "$pkg/centralnicepp/tests/lang-test.php"
 
       - name: Publish the release
         env:
