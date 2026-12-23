@@ -12,15 +12,18 @@ php tests/xml-validate.php /path/to/epp-schemas
   contact:info with `loc` and `int` forms and a `pendingDelete` status) and tests the helpers
   (transliteration, phone, IDN, contact data, authInfo rules, contact ids), the TLS context options
   (verification on, TLS 1.2+, client certificate, `ssl://` hosts only), authInfo masking for the
-  module log, and the postcode / email restrictions.
+  module log, the postcode / email restrictions, and the date comparison that recognises an already
+  executed renewal.
 - `module-test.php` runs the WHMCS functions against a fake EPP client and WHMCS stand-ins
-  (`tests/whmcs-stubs.php`): contact saving (update in place only for the client's own contact;
-  another or unknown client's contact is never edited; shared contact split, takeover of foreign
+  (`tests/whmcs-stubs.php`): contact saving (only address, phone and email in place, and only for the
+  client's own contact; another name or organisation gets another contact on this domain only; a contact
+  of another or unknown client, or on a domain moved to another client, is never edited; shared contact split, takeover of foreign
   contacts, registrar tech contact kept), registration (double-call guard, contacts reused per
   client only, "object exists" accepted only for this order's fresh domain), renew,
-  restore + renew from the old expiry date, registrar lock after registration and transfer (a failed
+  restore + renew from the old expiry date, a renewal whose answer was lost (not sent twice), the session
+  (one `<hello>` when idle, new connection after a transport failure), the management check, registrar lock after registration and transfer (a failed
   lock only logged), TransferDomain / TransferSync takeover (also with domain-only params read from
-  WHMCS), Sync (auto-deleted domain →
+  WHMCS; lost answers and retries; domains held by another client), Sync (auto-deleted domain →
   expired; 2201 is an error, not a transfer), CheckAvailability (premium, claims and reserved
   names → reserved), and suffixes without contacts (registration without contacts, retry with the
   other model when the list is stale, 2302 check, contact pages, transfer takeover skipped).
@@ -90,7 +93,8 @@ In a development WHMCS with the module in *Test environment* mode:
 - [ ] register a domain for an individual and for a company (accented names → ASCII in the registry)
 - [ ] a second registration with the same registrant reuses the contact (no new id in the module log)
 - [ ] change nameservers; register, modify, delete a child nameserver
-- [ ] change contact details: all roles the same; only the registrant different
+- [ ] change contact details: another address in every role → `contact:update`; another name → new contact on
+      this domain only; only the registrant different
 - [ ] registrar lock on/off, *Get EPP Code*; a new registration and a completed transfer are locked
 - [ ] renew; renew a domain in redemption
 - [ ] transfer in from a second OT&E account; contacts replaced after TransferSync
@@ -110,7 +114,7 @@ Settle them with the OT&E run or CentralNic support:
 
 | Question | Current behaviour | How to check |
 |---|---|---|
-| Is the `CLIENTAREA` constant defined on client area module calls (management check, generic errors)? | checks run only when it is defined | change nameservers as a client on a non-Active domain row |
+| Is the `CLIENTAREA` constant defined on client area module calls (management check, generic errors)? | the management check runs unless `ADMINAREA` or the command line is recognised; the generic errors only when `CLIENTAREA` is defined | change nameservers as a client on a non-Active domain row |
 | Does the WHMCS Smarty accept `nofilter` in `dnssec.tpl`? | expected (Smarty 3.1) | open the DNSSEC page |
 | Is a renewal needed after restoring an expired domain, or does the restore include it? | restore, then renew the ordered years from the old expiry date | renew an auto-deleted domain on OT&E |
 | Exactly when does an unrenewed domain go to pendingDelete on auto-delete (at the expiry time, or at a daily run)? | a renewal before the expiry date is assumed to be in time; after that RenewDomain restores | let an OT&E domain expire |

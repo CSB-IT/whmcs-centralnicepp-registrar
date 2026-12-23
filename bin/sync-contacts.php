@@ -28,7 +28,6 @@ if (isset($options['help'])) {
 require __DIR__ . '/../../../../init.php';
 
 use CentralNicEpp\Epp\Client;
-use CentralNicEpp\Vendor\Metaregistrar\EPP\eppException;
 use WHMCS\Database\Capsule;
 
 $registrar = new \WHMCS\Module\Registrar();
@@ -47,9 +46,9 @@ $oneLine = function ($text) {
     return trim(preg_replace('/\s+/', ' ', (string) $text));
 };
 
-// An EPP error answer is 2000+; anything else is a transport failure every further command would hit too.
+// No EPP answer: a transport failure that every further command would hit too.
 $abortOnTransportError = function (\Throwable $e) use ($oneLine) {
-    if (!$e instanceof eppException || (int) $e->getCode() < 2000) {
+    if (Client::isTransportError($e)) {
         fwrite(STDERR, "Aborting, CentralNic EPP is not reachable: " . $oneLine($e->getMessage()) . "\n");
         exit(2);
     }
@@ -69,10 +68,10 @@ $techContact = strtoupper(trim((string) (centralnicepp_settings()['TechContact']
 
 $query = Capsule::table('tbldomains')
     ->where('registrar', 'centralnicepp')
-    ->whereIn('status', ['Active', 'Pending Transfer', 'Grace', 'Redemption'])
+    ->whereIn('status', CENTRALNICEPP_LIVE_STATUSES)
     ->orderBy('domain');
 if ($onlyDomain !== null) {
-    $query->where('domain', $onlyDomain);
+    $query->whereIn('domain', centralnicepp_domainForms($onlyDomain));
 }
 $domains = $query->get(['id', 'userid', 'domain']);
 

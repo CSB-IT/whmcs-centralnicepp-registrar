@@ -149,14 +149,14 @@ function centralnicepp_error(\Throwable $e, string $context = ''): array
 }
 
 /**
- * In the client area, refuses to act on a domain the client should not manage at the registry: the
- * WHMCS row must be this module's, Active, and the newest live row of its name (an old client's row
- * of a name that another client registered since must not reach the registry). Outside the client
- * area (admin, cron) it does nothing.
+ * Refuses to act on a domain the client should not manage at the registry: the WHMCS row must be this
+ * module's, Active, and the newest live row of its name (an old client's row of a name that another
+ * client registered since must not reach the registry). Only the admin area and the command line (cron)
+ * are exempt; the client area and every environment that is not recognised are checked.
  */
-function centralnicepp_assertClientMayManage(array $params): void
+function centralnicepp_assertClientMayManage(array $params, string $sapi = PHP_SAPI): void
 {
-    if (!defined('CLIENTAREA')) {
+    if (!defined('CLIENTAREA') && (defined('ADMINAREA') || $sapi === 'cli')) {
         return;
     }
     $row = Capsule::table('tbldomains')->where('id', (int) ($params['domainid'] ?? 0))->first(['id', 'domain', 'registrar', 'status']);
@@ -164,9 +164,9 @@ function centralnicepp_assertClientMayManage(array $params): void
         throw new InvalidArgumentException(centralnicepp_lang('centralnicepp_error_notmanageable', 'This domain cannot be managed now.'));
     }
     $newer = Capsule::table('tbldomains')
-        ->where('domain', $row->domain)
+        ->whereIn('domain', centralnicepp_domainForms($row->domain))
         ->where('id', '>', (int) $row->id)
-        ->whereNotIn('status', ['Cancelled', 'Transferred Away', 'Fraud'])
+        ->whereNotIn('status', CENTRALNICEPP_CLOSED_STATUSES)
         ->exists();
     if ($newer) {
         throw new InvalidArgumentException(centralnicepp_lang('centralnicepp_error_notmanageable', 'This domain cannot be managed now.'));
@@ -204,6 +204,24 @@ function centralnicepp_asciiDomain(string $name): string
         }
     }
     return strtolower($name);
+}
+
+/**
+ * The forms tbldomains may hold a name in: as given, the A-label and the Unicode form.
+ *
+ * @return string[]
+ */
+function centralnicepp_domainForms(string $name): array
+{
+    $ascii = centralnicepp_asciiDomain($name);
+    $forms = [$name, $ascii];
+    if (strpos($ascii, 'xn--') !== false && function_exists('idn_to_utf8')) {
+        $unicode = idn_to_utf8($ascii, IDNA_NONTRANSITIONAL_TO_UNICODE, INTL_IDNA_VARIANT_UTS46);
+        if ($unicode !== false) {
+            $forms[] = $unicode;
+        }
+    }
+    return array_values(array_unique($forms));
 }
 
 function centralnicepp_isEppError(\Throwable $e, int $code): bool
@@ -248,15 +266,50 @@ function centralnicepp_domainHasContacts(InfoDomainResponse $info): bool
     return trim((string) $info->getDomainRegistrant()) !== '' || array_filter($info->getContactIdsByType());
 }
 
+/** tbldomains.status values of a domain that is live at the registry */
+const CENTRALNICEPP_LIVE_STATUSES = ['Active', 'Pending Transfer', 'Grace', 'Redemption'];
+
+/** tbldomains.status values of a domain row that is over for good */
+const CENTRALNICEPP_CLOSED_STATUSES = ['Cancelled', 'Transferred Away', 'Fraud'];
+
+/**
+ * The WHMCS client of the domain: from the params, else from its tbldomains row (TransferSync and Sync
+ * may be called with the domain fields only). 0 when unknown.
+ */
+function centralnicepp_domainUserId(array $params): int
+{
+    $userid = (int) ($params['userid'] ?? 0);
+    return $userid > 0 ? $userid : (int) Capsule::table('tbldomains')->where('id', (int) ($params['domainid'] ?? 0))->value('userid');
+}
+
+/**
+ * Whether another live row of this module or another WHMCS client than the params' holds the domain.
+ *
+ * @param bool $anyOpen also count rows that are not live but not closed either (Pending, Expired)
+ */
+function centralnicepp_domainHeldElsewhere(array $params, string $domain, bool $anyOpen = false): bool
+{
+    $domainId = (int) ($params['domainid'] ?? 0);
+    $userid = centralnicepp_domainUserId($params);
+    $rows = Capsule::table('tbldomains')
+        ->where('registrar', 'centralnicepp')
+        ->whereIn('domain', centralnicepp_domainForms($domain));
+    $rows = $anyOpen ? $rows->whereNotIn('status', CENTRALNICEPP_CLOSED_STATUSES) : $rows->whereIn('status', CENTRALNICEPP_LIVE_STATUSES);
+    return $rows
+        ->where(function ($query) use ($domainId, $userid) {
+            $query->where('id', '!=', $domainId)->orWhere('userid', '!=', $userid);
+        })
+        ->exists();
+}
+
 /**
  * Whether another live WHMCS row (not this order's) holds the domain name.
  */
 function centralnicepp_otherLiveDomainRow(array $params, string $domain): bool
 {
-    $names = array_unique([$domain, strtolower(trim(($params['sld'] ?? '') . '.' . ltrim((string) ($params['tld'] ?? ''), '.'), '.'))]);
     $ids = Capsule::table('tbldomains')
-        ->whereIn('domain', $names)
-        ->whereIn('status', ['Active', 'Pending Transfer', 'Grace', 'Redemption'])
+        ->whereIn('domain', centralnicepp_domainForms($domain))
+        ->whereIn('status', CENTRALNICEPP_LIVE_STATUSES)
         ->pluck('id');
     foreach ($ids as $id) {
         if ((int) $id !== (int) ($params['domainid'] ?? 0)) {
@@ -278,6 +331,96 @@ function centralnicepp_date($value): string
         throw new RuntimeException('Invalid date from the registry: ' . $value);
     }
     return gmdate('Y-m-d', $time);
+}
+
+/**
+ * How far the WHMCS expiry date may be ahead of the registry's in centralnicepp_alreadyRenewed().
+ */
+const CENTRALNICEPP_RENEW_TOLERANCE_DAYS = 14;
+
+/**
+ * Whether the registry expiry date is already $years later than the one WHMCS has: an earlier renewal
+ * was executed, but its answer was lost, so WHMCS never moved its own date.
+ *
+ * @param string $registryExpiry YYYY-MM-DD
+ * @param string $storedExpiry   tbldomains.expirydate; false is returned when it is not a real date
+ */
+function centralnicepp_alreadyRenewed(string $registryExpiry, string $storedExpiry, int $years): bool
+{
+    if (!preg_match('/^([1-9]\d{3}-\d{2}-\d{2})/', $storedExpiry, $m)) {
+        return false;
+    }
+    $renewed = strtotime($m[1] . ' 00:00:00 UTC +' . $years . ' years -' . CENTRALNICEPP_RENEW_TOLERANCE_DAYS . ' days');
+    return $renewed !== false && strtotime($registryExpiry . ' 00:00:00 UTC') >= $renewed;
+}
+
+/**
+ * After a failed renewal: whether it was executed all the same and only its answer was lost. Asked at
+ * once, because after a Sync the WHMCS date no longer shows it (see centralnicepp_alreadyRenewed()). An EPP
+ * error result means that it was not executed.
+ *
+ * @param string $expiry the registry expiry date before the renewal, YYYY-MM-DD
+ * @throws RuntimeException when there was no answer and the renewal is not visible (it may still be
+ *                          executed) or CentralNic cannot be asked, so that nobody retries blindly
+ */
+function centralnicepp_renewedAnyway(Client $client, string $domain, string $expiry, int $years, \Throwable $error): bool
+{
+    if (!Client::isTransportError($error)) {
+        return false;
+    }
+    try {
+        $now = centralnicepp_date($client->domainInfo($domain)->getDomainExpirationDate());
+        if (centralnicepp_alreadyRenewed($now, $expiry, $years)) {
+            return true;
+        }
+        $state = 'CentralNic still shows the old expiry date of ' . $domain . ' (' . $now . ')';
+    } catch (\Exception $e) {
+        $state = 'It is unknown whether CentralNic renewed ' . $domain . ' (it expired on ' . $expiry . ' before)';
+    }
+    throw new RuntimeException($error->getMessage() . ' ' . $state
+        . ': check its expiry date at CentralNic before retrying, a second renewal is charged again.', 0, $error);
+}
+
+/**
+ * How long after the transfer date a repeated transfer request still counts as the same transfer.
+ */
+const CENTRALNICEPP_TRANSFER_RETRY_DAYS = 7;
+
+/**
+ * After a failed transfer request: whether the transfer has gone through (true) or is pending (false)
+ * after all, because an answer was lost or this is a retry of such a request; null when neither.
+ *
+ * Never for a refused auth code, nor for a domain that another WHMCS row or client holds. A pending
+ * transfer must have been requested by us. A domain that is ours must have been transferred recently:
+ * otherwise ordering the transfer of any domain already with us would hand it to the orderer, whatever
+ * the auth code. That goes for a transport error too: the connection may have failed before the request
+ * was sent.
+ */
+function centralnicepp_transferDoneAnyway(Client $client, string $domain, string $authInfo, array $params, \Throwable $error): ?bool
+{
+    // Pending rows count too: the transfer may be another client's order whose answer was lost.
+    if (centralnicepp_isEppError($error, Client::AUTHORIZATION_ERROR) || centralnicepp_isEppError($error, Client::AUTHENTICATION_ERROR)
+        || centralnicepp_domainHeldElsewhere($params, $domain, true)) {
+        return null;
+    }
+    try {
+        try {
+            $info = $client->domainInfo($domain);
+            if ($client->isOurs($info->getDomainClientId())) {
+                $transferred = strtotime((string) $info->getDomainTransferDate());
+                return $transferred !== false && time() - $transferred <= CENTRALNICEPP_TRANSFER_RETRY_DAYS * 86400 ? true : null;
+            }
+        } catch (eppException $e) {
+            // Another registrar's domain may be refused; the transfer query still tells.
+            if (!centralnicepp_isEppError($e, Client::AUTHORIZATION_ERROR)) {
+                return null;
+            }
+        }
+        $transfer = $client->domainTransferQuery($domain, $authInfo);
+        return $transfer->getTransferStatus() === 'pending' && $client->isOurs($transfer->getTransferRequestClientId()) ? false : null;
+    } catch (\Exception $e) {
+        return null;
+    }
 }
 
 /**
@@ -417,18 +560,35 @@ function centralnicepp_phone(string $phone): string
 }
 
 /**
- * Whether a registry contact holds the given data, compared case- and whitespace-insensitively.
+ * Case- and whitespace-insensitive comparison of a registry value with a WHMCS one.
  */
-function centralnicepp_contactMatches(InfoContactResponse $contact, array $data): bool
+function centralnicepp_sameText($a, $b): bool
 {
     $normalize = function ($value) {
         $value = InfoContactResponse::decode($value);
         return mb_convert_case(trim(preg_replace('/\s+/u', ' ', $value)), MB_CASE_LOWER, 'UTF-8');
     };
+    return $normalize($a) === $normalize($b);
+}
 
+/**
+ * Whether the data are of the person and organisation a registry contact names.
+ */
+function centralnicepp_contactIsPerson(InfoContactResponse $contact, array $data): bool
+{
+    return centralnicepp_sameText($contact->getDecodedName(), $data['name'])
+        && centralnicepp_sameText($contact->getDecodedCompanyname(), $data['org']);
+}
+
+/**
+ * Whether a registry contact holds the given data, compared case- and whitespace-insensitively.
+ */
+function centralnicepp_contactMatches(InfoContactResponse $contact, array $data): bool
+{
+    if (!centralnicepp_contactIsPerson($contact, $data)) {
+        return false;
+    }
     $pairs = [
-        [$contact->getDecodedName(), $data['name']],
-        [$contact->getDecodedCompanyname(), $data['org']],
         [implode(' ', $contact->getDecodedStreets()), implode(' ', $data['streets'])],
         [$contact->getContactCity(), $data['city']],
         [$contact->getContactProvince(), $data['sp']],
@@ -438,7 +598,7 @@ function centralnicepp_contactMatches(InfoContactResponse $contact, array $data)
         [$contact->getContactEmail(), $data['email']],
     ];
     foreach ($pairs as [$registry, $whmcs]) {
-        if ($normalize($registry) !== $normalize($whmcs)) {
+        if (!centralnicepp_sameText($registry, $whmcs)) {
             return false;
         }
     }
@@ -534,18 +694,81 @@ function centralnicepp_contactOwner(string $eppId): int
 }
 
 /**
+ * Whether this client's changes may be written into a contact of ours: it is recorded for exactly this
+ * client, and the domain it was created for is not another WHMCS client's now (moved since). Domains
+ * that reused the contact and were moved are found by Sync, see centralnicepp_noteSharedContacts().
+ */
+function centralnicepp_contactEditableBy(string $eppId, int $userid): bool
+{
+    if ($userid <= 0 || centralnicepp_contactOwner($eppId) !== $userid) {
+        return false;
+    }
+    $domain = (string) Capsule::table('mod_centralnicepp_contacts')->where('EPPid', strtoupper($eppId))->value('domain');
+    return $domain === '' || !Capsule::table('tbldomains')
+        ->where('registrar', 'centralnicepp')
+        ->whereIn('domain', centralnicepp_domainForms($domain))
+        ->whereIn('status', CENTRALNICEPP_LIVE_STATUSES)
+        ->where('userid', '!=', $userid)
+        ->exists();
+}
+
+/**
+ * Marks the contacts of a domain that are recorded for another WHMCS client as shared (0). Run by Sync,
+ * so a domain moved to another client stops the previous client from changing its contacts in place
+ * (EPP cannot tell which domains use a contact).
+ */
+function centralnicepp_noteSharedContacts(InfoDomainResponse $info, int $userid): void
+{
+    $ids = [trim((string) $info->getDomainRegistrant())];
+    foreach ($info->getContactIdsByType() as $typeIds) {
+        $ids = array_merge($ids, $typeIds);
+    }
+    foreach (array_unique(array_map('strtoupper', array_filter($ids))) as $id) {
+        if (!in_array(centralnicepp_contactOwner($id), [0, $userid], true)) {
+            Capsule::table('mod_centralnicepp_contacts')->where('EPPid', $id)->update(['userid' => 0, 'updated_at' => date('Y-m-d H:i:s')]);
+        }
+    }
+}
+
+/**
+ * Whether the registry shows that $registrar, which it names as the registrar of a domain, is this
+ * account under another id than the EPP username: the registrant is a contact this module recorded, and
+ * it belongs to the same registrar. After a real transfer away the contact stays with us.
+ */
+function centralnicepp_isOurOtherId(Client $client, string $registrar, string $registrantId): bool
+{
+    if ($registrantId === '') {
+        return false;
+    }
+    centralnicepp_ensureContactsTable();
+    if (!Capsule::table('mod_centralnicepp_contacts')->where('EPPid', strtoupper($registrantId))->exists()) {
+        return false;
+    }
+    try {
+        return strcasecmp(trim((string) $client->contactInfo($registrantId)->getContactClientId()), trim($registrar)) === 0;
+    } catch (eppException $e) {
+        if (centralnicepp_isEppError($e, Client::AUTHORIZATION_ERROR) || centralnicepp_isEppError($e, Client::OBJECT_DOES_NOT_EXIST)) {
+            return false;
+        }
+        throw $e;
+    }
+}
+
+/**
  * A contact of ours holding the given data for WHMCS client $userid: an earlier one of the same
  * client with the same email and data if there is one, else a new contact. Contacts are never
  * shared between clients: a shared contact edited by one client would change the other's domains.
  * Contacts on pendingDelete (CentralNic purges unlinked contacts) are not reused.
+ *
+ * @param string[] $notThese ids (upper-case) not to reuse, because they are about to get other data
  */
-function centralnicepp_contactFor(array $data, string $role, ?string $domain, int $userid): string
+function centralnicepp_contactFor(array $data, string $role, ?string $domain, int $userid, array $notThese = []): string
 {
     static $memo = [];
 
     centralnicepp_validateContactData($data, $role);
     $key = $userid . ':' . md5(json_encode($data));
-    if (isset($memo[$key])) {
+    if (isset($memo[$key]) && !in_array($memo[$key], $notThese, true)) {
         return $memo[$key];
     }
 
@@ -561,6 +784,9 @@ function centralnicepp_contactFor(array $data, string $role, ?string $domain, in
         : [];
 
     foreach ($candidates as $candidate) {
+        if (in_array(strtoupper((string) $candidate), $notThese, true)) {
+            continue;
+        }
         try {
             $contact = $client->contactInfo($candidate);
         } catch (eppException $e) {

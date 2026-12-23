@@ -28,6 +28,7 @@ use CentralNicEpp\Vendor\Metaregistrar\EPP\eppException;
 use CentralNicEpp\Vendor\Metaregistrar\EPP\eppHost;
 use WHMCS\Application\Support\Facades\App;
 use WHMCS\Carbon;
+use WHMCS\Database\Capsule;
 use WHMCS\Domains\DomainLookup\ResultsList;
 use WHMCS\Domains\DomainLookup\SearchResult;
 
@@ -191,11 +192,21 @@ function centralnicepp_TransferDomain($params)
         $client = centralnicepp_epp();
         $years = max(1, (int) ($params['regperiod'] ?? 1));
 
-        $response = $client->domainTransfer($domain, $authInfo, $years);
-
         // 1001: pending until the losing registrar approves it, or five days pass; TransferSync then
         // finishes it (lock, contacts). 1000: done at once, so it is finished now.
-        if ((int) $response->getResultCode() === 1000) {
+        try {
+            $completed = (int) $client->domainTransfer($domain, $authInfo, $years)->getResultCode() === 1000;
+        } catch (\Exception $e) {
+            // The request may have been executed all the same: its answer, or that of an earlier try, was lost.
+            $completed = centralnicepp_transferDoneAnyway($client, $domain, $authInfo, $params, $e);
+            if ($completed === null) {
+                throw $e;
+            }
+            logActivity('centralnicepp TransferDomain ' . $domain . ': ' . $e->getMessage() . ' The domain is '
+                . ($completed ? 'already ours' : 'pending transfer to us') . ' at CentralNic, so the transfer counts as requested.');
+        }
+
+        if ($completed) {
             try {
                 $info = $client->domainInfo($domain);
             } catch (\Exception $e) {
@@ -221,7 +232,7 @@ function centralnicepp_RenewDomain($params)
     try {
         $client = centralnicepp_epp();
         $info = $client->domainInfo($domain);
-        $years = (int) $params['regperiod'];
+        $years = max(1, min(10, (int) $params['regperiod']));
 
         // A domain in the Redemption Grace Period is restored first (no restore report needed). On
         // the auto-delete policy this is every domain renewed after its expiry date; the renewal
@@ -231,8 +242,25 @@ function centralnicepp_RenewDomain($params)
             $info = $client->domainInfo($domain);
         }
 
+        // Checked after the restore, on the date it left: a restore whose renewal failed is renewed by
+        // the retry, a renewal whose answer was lost is not sent (and charged) again.
         $registryExpiry = centralnicepp_date($info->getDomainExpirationDate());
-        $client->domainRenew($domain, $registryExpiry, $years);
+        $stored = (string) Capsule::table('tbldomains')->where('id', (int) ($params['domainid'] ?? 0))->value('expirydate');
+        if (centralnicepp_alreadyRenewed($registryExpiry, $stored, $years)) {
+            throw new RuntimeException('No renewal was sent: ' . $domain . ' already expires on ' . $registryExpiry . ' at CentralNic, but on '
+                . substr($stored, 0, 10) . ' in WHMCS, so this ' . $years . '-year renewal was probably done earlier and its answer lost.'
+                . ' Synchronise the domain (Sync) instead of retrying; renewing again after that adds and charges further years.');
+        }
+
+        try {
+            $client->domainRenew($domain, $registryExpiry, $years);
+        } catch (\Exception $e) {
+            if (!centralnicepp_renewedAnyway($client, $domain, $registryExpiry, $years, $e)) {
+                throw $e;
+            }
+            logActivity('centralnicepp RenewDomain ' . $domain . ': ' . $e->getMessage()
+                . ' The expiry date at CentralNic has moved, so the renewal counts as done.');
+        }
 
         return ['success' => true];
     } catch (\Exception $e) {
@@ -396,12 +424,13 @@ function centralnicepp_GetContactDetails($params)
 }
 
 /**
- * Saves the contact details per role. A contact of ours that was created for this WHMCS client and
- * that only the saved roles use, all with the same new data, is updated in place. Any other role
- * (contact shared with a role that gets other data, of unknown or another client's ownership, or
- * another registrar's) gets a contact of this client with its data (reused or new) instead, so an
- * edit never reaches another client's domain. The configured registrar tech contact is never
- * changed from here.
+ * Saves the contact details per role. Only the address, phone and email of a contact are ever changed
+ * in place, and only when it is this WHMCS client's alone and every role it holds is saved with the same
+ * new data. Any other role (another name or organisation, a contact shared with a role that gets other
+ * data, of unknown or another client's ownership, or another registrar's) gets a contact of this client
+ * with its data (reused or new) instead, on this domain only: a contact is usually on more domains, and
+ * none of the others may get another registrant. The configured registrar tech contact is never changed
+ * from here.
  */
 function centralnicepp_SaveContactDetails($params)
 {
@@ -437,7 +466,8 @@ function centralnicepp_SaveContactDetails($params)
             }
         }
 
-        $wanted = [];   // type => new contact id
+        $updates = [];  // contact id => new data, in place
+        $replace = [];  // roles that need another contact
         $assigned = []; // roles already handled
 
         foreach ($holders as $key => $holder) {
@@ -466,14 +496,13 @@ function centralnicepp_SaveContactDetails($params)
                 return json_encode($data[$role]);
             }, $roles));
 
-            // Update in place: ours, created for this WHMCS client (so no other client's domain uses
-            // it), every role it holds is being saved, all with the same data.
-            if ($contact && $userid > 0 && centralnicepp_contactOwner($holder['id']) === $userid
-                && count($distinct) === 1 && count($roles) === count($holder['roles'])) {
-                $new = $data[$roles[0]];
-                if (!centralnicepp_contactMatches($contact, $new)) {
-                    $client->contactUpdate($holder['id'], $new);
-                    centralnicepp_storeContact($holder['id'], $new, null, $userid);
+            // Update in place: ours, this WHMCS client's alone, the same person and organisation, every role
+            // it holds is being saved, all with the same data.
+            if ($contact && count($distinct) === 1 && count($roles) === count($holder['roles'])
+                && centralnicepp_contactIsPerson($contact, $data[$roles[0]]) && centralnicepp_contactEditableBy($holder['id'], $userid)) {
+                if (!centralnicepp_contactMatches($contact, $data[$roles[0]])) {
+                    // contact:update sends the whole postal info: name and organisation as the registry has them.
+                    $updates[$key] = ['name' => $contact->getDecodedName(), 'org' => $contact->getDecodedCompanyname()] + $data[$roles[0]];
                 }
                 $assigned = array_merge($assigned, $roles);
                 continue;
@@ -481,23 +510,33 @@ function centralnicepp_SaveContactDetails($params)
 
             foreach ($roles as $role) {
                 $assigned[] = $role;
-                if ($contact && centralnicepp_contactMatches($contact, $data[$role])) {
-                    continue;
+                if (!$contact || !centralnicepp_contactMatches($contact, $data[$role])) {
+                    $replace[] = $role;
                 }
-                $wanted[CENTRALNICEPP_ROLES[$role]] = centralnicepp_contactFor($data[$role], strtolower($role), $domain, $userid);
             }
         }
 
         // Roles with no contact yet (e.g. no billing contact) are left alone; a missing admin or tech
         // contact is added.
-        foreach ($data as $role => $roleData) {
+        foreach (array_keys($data) as $role) {
             if (!in_array($role, $assigned, true) && in_array(CENTRALNICEPP_ROLES[$role], ['registrant', 'admin', 'tech'], true)) {
-                $wanted[CENTRALNICEPP_ROLES[$role]] = centralnicepp_contactFor($roleData, strtolower($role), $domain, $userid);
+                $replace[] = $role;
             }
         }
 
+        // Everything is checked and planned: now the changes. Contacts about to be updated are not reused.
+        $changing = array_map('strval', array_keys($updates));
+        $wanted = [];
+        foreach ($replace as $role) {
+            $wanted[CENTRALNICEPP_ROLES[$role]] = centralnicepp_contactFor($data[$role], strtolower($role), $domain, $userid, $changing);
+        }
         if ($wanted) {
             centralnicepp_setDomainContacts($domain, $info, $wanted);
+        }
+        foreach ($updates as $key => $new) {
+            $id = $holders[$key]['id'];
+            $client->contactUpdate($id, $new);
+            centralnicepp_storeContact($id, $new, null, $userid);
         }
 
         return ['success' => true];
@@ -585,7 +624,17 @@ function centralnicepp_Sync($params)
         $info = $client->domainInfo($domain);
 
         if (!$client->isOurs($info->getDomainClientId())) {
+            $registrar = trim((string) $info->getDomainClientId());
+            if (centralnicepp_isOurOtherId($client, $registrar, trim((string) $info->getDomainRegistrant()))) {
+                return ['error' => 'CentralNic names ' . $registrar . ' as the registrar of ' . $domain . ' and of our own contact on it, but the module logs in as '
+                    . $client->getRegistrarId() . ': check the EPP username. The domain was not marked as transferred away.'];
+            }
             return ['transferredAway' => true];
+        }
+
+        $userid = centralnicepp_domainUserId($params);
+        if ($userid > 0 && !centralnicepp_domainHeldElsewhere($params, $domain)) {
+            centralnicepp_noteSharedContacts($info, $userid);
         }
 
         $expiry = centralnicepp_date($info->getDomainExpirationDate());
@@ -625,6 +674,11 @@ function centralnicepp_TransferSync($params)
         }
 
         if ($info && $client->isOurs($info->getDomainClientId())) {
+            // Ours, but not through this order: its contacts and WHMCS row belong to someone else.
+            if (centralnicepp_domainHeldElsewhere($params, $domain)) {
+                return ['error' => $domain . ' is ours at CentralNic, but another WHMCS domain or client holds it: the transfer was not'
+                    . ' completed and nothing was changed. Close the other domain in WHMCS if it is out of date.'];
+            }
             centralnicepp_finishTransfer($client, $domain, $info, $params, 'TransferSync');
             return [
                 'completed' => true,

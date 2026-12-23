@@ -103,6 +103,8 @@ the TLS key outside the web root, and deny-all web access to the module folder. 
   transfer the domain gets new contacts of ours from the client's WHMCS details (not on suffixes
   without contacts).
 - **authInfo**: write-only; 16–48 characters with upper and lower case, digit and symbol (24 generated).
+- **Contact changes**: only the address, phone and email of a contact are changed in place, because it may be
+  on more domains of the client; another name or organisation gives this domain another contact.
 - **Unused contacts are purged** by CentralNic; the module never reuses a contact on `pendingDelete`.
 
 ## CLI scripts

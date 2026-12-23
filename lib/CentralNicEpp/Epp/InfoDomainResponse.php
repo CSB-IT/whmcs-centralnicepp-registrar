@@ -106,4 +106,12 @@ class InfoDomainResponse extends eppDnssecInfoDomainResponse
         }
         return $contacts;
     }
+
+    /**
+     * The date of the last transfer (domain:trDate), or null.
+     */
+    public function getDomainTransferDate()
+    {
+        return $this->queryPath('/epp:epp/epp:response/epp:resData/domain:infData/domain:trDate');
+    }
 }

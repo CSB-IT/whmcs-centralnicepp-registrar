@@ -66,6 +66,10 @@ $eq('phone ok', centralnicepp_phone('+36.301234567'), '+36.301234567');
 $eq('phone spaces', centralnicepp_phone('+36.30 123 4567'), '+36.301234567');
 $eq('phone bad', centralnicepp_phone('06301234567'), '');
 $eq('idn', centralnicepp_asciiDomain('Árvíztűrő.XYZ'), idn_to_ascii('árvíztűrő.xyz', IDNA_NONTRANSITIONAL_TO_ASCII, INTL_IDNA_VARIANT_UTS46));
+$eq('idn forms', [centralnicepp_domainForms('xn--bcher-kva.xyz'), centralnicepp_domainForms('example.xyz')], [['xn--bcher-kva.xyz', 'bücher.xyz'], ['example.xyz']]);
+foreach ([['2028-01-10', '2027-01-10', 1, true], ['2028-01-10', '2027-01-20', 1, true], ['2027-01-10', '2027-01-10', 1, false], ['2028-01-10', '2027-01-10', 2, false], ['2028-01-10', '0000-00-00', 1, false]] as [$registry, $stored, $years, $want]) {
+    $eq("already renewed: $registry / $stored / $years", centralnicepp_alreadyRenewed($registry, $stored, $years), $want);
+}
 $data = centralnicepp_contactData('János', 'Kovács', 'Kovács Kft.', ['Fő utca 1.', ''], 'Győr', 'Győr-Moson-Sopron', '9021', 'UK', '+36.301234567', 'a@example.com');
 $eq('contact data', $data, ['name' => 'Janos Kovacs', 'org' => 'Kovacs Kft.', 'streets' => ['Fo utca 1.'], 'city' => 'Gyor', 'sp' => 'Gyor-Moson-Sopron', 'pc' => '9021', 'cc' => 'GB', 'voice' => '+36.301234567', 'email' => 'a@example.com']);
 $details = centralnicepp_contactDataFromDetails(['First Name' => 'A', 'Last Name' => 'B', 'Company Name' => '', 'Email Address' => 'x@y.hu', 'Address 1' => 'S 1', 'City' => 'C', 'Country' => 'hu', 'Phone Number' => '301234567', 'Phone Country Code' => '36']);
