@@ -35,7 +35,7 @@ certificate, the module architecture and testing.
    EPP password, certificate paths. *Test environment* uses OT&E (an OT&E account from the console's
    *Test* page, with its own certificate upload).
 4. Language strings: include `lang/<language>.inc.php` from `[WHMCS]/lang/overrides/<language>.php`
-   (english, hungarian, german, slovenian, spanish), e.g. in `english.php`:
+   (english, hungarian, german, slovenian, spanish, polish), e.g. in `english.php`:
    `include __DIR__ . '/../../modules/registrars/centralnicepp/lang/english.inc.php';`. Each
    language needs its own include: WHMCS does not fall back to the override of another language, and the
    module then shows its built-in English texts.
