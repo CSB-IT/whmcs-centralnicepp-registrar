@@ -36,7 +36,7 @@ certificate, the module architecture and testing.
    *Test* page, with its own certificate upload).
 4. Language strings: include `lang/<language>.inc.php` from `[WHMCS]/lang/overrides/<language>.php`
    (english, hungarian, german, slovenian, spanish, polish, czech,
-   romanian, chinese), e.g. in `english.php`:
+   romanian, chinese, slovak, croatian, italian), e.g. in `english.php`:
    `include __DIR__ . '/../../modules/registrars/centralnicepp/lang/english.inc.php';`. Each
    language needs its own include: WHMCS does not fall back to the override of another language, and the
    module then shows its built-in English texts.
